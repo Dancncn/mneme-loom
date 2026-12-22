@@ -5,15 +5,14 @@ import sys
 from pathlib import Path
 
 
-def check_sample(row: dict[str, int]) -> None:
+def expected_counts(latency: int, n: int, resident: int) -> dict[str, int]:
     # One request and four beats occupy L+4 clocks. While a tile computes,
     # the next tile can fill the other slot. No prefetch across dots.
-    burst = row["latency"] + 4
-    n, resident = row["uses"], row["resident"]
+    burst = latency + 4
     preload = 4 * burst if resident else 0
     fetch = burst if resident else 2 * burst
     dot = fetch + 3 * max(16, fetch) + 16
-    expected = {
+    return {
         "preload_cycles": preload,
         "first_cycles": 1 + preload + dot,
         "cycles": 1 + preload + n * dot,
@@ -21,7 +20,11 @@ def check_sample(row: dict[str, int]) -> None:
         "mac_cycles": 64 * n,
         "wait_cycles": preload + n * (dot - 64),
     }
-    for key, value in expected.items():
+
+
+def check_sample(row: dict[str, int]) -> None:
+    counts = expected_counts(row["latency"], row["uses"], row["resident"])
+    for key, value in counts.items():
         if row[key] != value:
             raise ValueError(f"Expected {key}={value}, measured {row}")
 
