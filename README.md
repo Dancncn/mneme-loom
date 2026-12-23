@@ -6,7 +6,7 @@ Mneme Loom 研究一个问题：当同类任务反复出现时，硬件能否复
 
 首个候选应用是 Agent 记忆检索。原型从向量相似度计算中的点积入手，用一条查询向量 A 依次与 N 条候选向量做点积。每条向量包含 64 个有符号 INT8 元素，结果为 INT32。当前实验覆盖点积和访存调度，尚未实现完整的检索索引或 Top-K 排序。
 
-[运行仿真](#运行仿真) · [端到端结果](#端到端结果) · [系统接口与测量方法](docs/system.md) · [加速器设计与独立测试](docs/accelerator.md)
+[运行仿真](#运行仿真) · [端到端结果](#端到端结果) · [硬件资源](#硬件资源) · [系统接口与测量方法](docs/system.md) · [加速器设计与独立测试](docs/accelerator.md)
 
 ## 系统架构
 
@@ -49,6 +49,8 @@ make system
 | `make select` | 独立测量选择器，不含处理器 | `build/selection.csv` |
 | `make bench` | 测量两条访存路径的交叉点 | `build/measurements.csv` |
 | `make sim` | 对照 Python 验证串行点积 | `build/vectors.txt` |
+| `make synth` | 用 Yosys 综合并统计资源 | `build/synth/resources.csv` |
+| `make synth-test` | 综合、验证监测器等价性并仿真两种网表 | `build/synth/*.trace`、`build/synth/equiv.log` |
 
 ## 端到端结果
 
@@ -78,3 +80,11 @@ make system
 Icarus Verilog 12.0 与 Verilator 5.032 对固定延迟的 1,200 批和动态延迟的 960 批生成了逐字节一致的测量表。两组测试分别校验了 10,080 和 8,064 个点积，在硬件输出、固件读取和发布三个位置均与 Python 参考值一致。
 
 仿真计入 CPU 启动、指令执行、命令下发、外存传输、SRAM 预装、计算和结果回读。任务描述符及输入向量在计时前已放入模型，指令与数据端口独立。结果只反映该模型下的周期数，尚无物理主频、面积或功耗测量。详见[测试负载、时间线与复现方法](docs/system.md)。
+
+## 硬件资源
+
+用 Yosys 0.52 将当前 SoC 映射到 Xilinx 7 系列 FPGA，得到 **1,417 个逻辑查找表、832 个触发器、1 个 DSP 和 28 个 RAM32M 分布式存储原语**。两条访存路径共用一个有符号 INT8 乘法器。PicoRV32 执行相同固件时，RTL、通用门级网表和 FPGA 网表在 7 批测试中的结果与关键事件周期一致。
+
+在独立的加速器实验中，从仅支持阈值扩展到四种策略和提前查表，增加 57 个查找表和 50 个触发器。再加入跨批历史提示，增加 51 个查找表、27 个触发器和 1 个 DSP。改用移位加法可省下这个 DSP，代价是再增加 74 个查找表。当前 SoC 仍由外部提供提示。
+
+在上述仿真依赖之外安装 `sudo apt install yosys`，运行 `make synth-test` 即可复现。详见[逻辑综合、对照设计与网表验证](docs/synthesis.md)。

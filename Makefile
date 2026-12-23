@@ -1,5 +1,6 @@
 PYTHON ?= python3
 RISCV_PREFIX ?= riscv64-unknown-elf-
+XC7_CELLS ?= /usr/share/yosys/xilinx/cells_sim.v
 SELECT_RTL = rtl/dot64.sv rtl/dot64_mem.sv rtl/dot64_select.sv
 SOC_RTL = $(SELECT_RTL) rtl/loom_mmio.sv rtl/loom_soc.sv rtl/read_latency.sv vendor/picorv32/picorv32.v
 
@@ -58,6 +59,18 @@ dynamic: soc-build monitor
 	$(PYTHON) -m model.dynamic
 	vvp build/tb_loom_soc.vvp +dynamic
 	$(PYTHON) -m bench.dynamic
+
+.PHONY: synth synth-test
+synth: plans firmware
+	$(PYTHON) synth/run.py $(SOC_RTL) synth/plan_cost.sv
+
+synth-test: synth vectors
+	yosys -ql build/synth/equiv.log synth/latency_equiv.ys
+	iverilog -g2012 -Ibuild -s tb_plan_cost -o build/synth/cost.vvp $(SELECT_RTL) rtl/read_latency.sv synth/plan_cost.sv tb/tb_plan_cost.sv
+	vvp build/synth/cost.vvp
+	iverilog -g2012 -Ibuild -s tb_gate_soc -o build/synth/rtl.vvp $(SOC_RTL) tb/tb_gate_soc.sv
+	vvp build/synth/rtl.vvp > build/synth/rtl.trace
+	$(PYTHON) synth/verify.py "$(XC7_CELLS)"
 
 # Keep the two simulators' output files separate for byte-for-byte comparison.
 crosscheck: system dynamic
