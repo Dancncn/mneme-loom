@@ -3,6 +3,7 @@
 module tb_dot64_select;
     logic clk = 1;
     logic rst_n, cmd_valid, cmd_ready, cmd_first;
+    logic cfg_valid = 0, cfg_overlap = 0, prepared_hit;
     logic [1:0] cmd_policy;
     logic [7:0] cmd_count, cmd_latency;
     logic [15:0] cmd_a_base, cmd_b_base;
@@ -66,18 +67,60 @@ module tb_dot64_select;
         end else if (out_valid !== 0) $fatal(1, "Unexpected result during control checks");
     endtask
 
+    task automatic configure(input logic overlap, input logic [7:0] n, hint);
+        @(negedge clk);
+        rst_n = 1;
+        cfg_valid = 1;
+        cfg_overlap = overlap;
+        cmd_valid = 0;
+        cmd_policy = 3;
+        cmd_count = n;
+        cmd_latency = hint;
+        @(posedge clk);
+        if (cmd_ready !== 1 || dispatch !== 0 || prepared_hit !== 0 || mem_req_valid !== 0)
+            $fatal(1, "CONFIG started execution");
+        #1;
+        cfg_valid = 0;
+        cfg_overlap = 0;
+        cmd_count = 0;
+        cmd_latency = 0;
+    endtask
+
     task automatic check_controls;
-        logic rule_path;
+        logic rule_path, early_path;
         probe(0, 0, 0, 0, 0);
         probe(1, 3, 1, 4, 0);  // Start lookup, then cancel before dispatch.
         probe(0, 0, 0, 0, 0);
+        configure(1, 1, 4);
+        configure(1, 64, 12);  // Replace the plan, then delay START.
+        repeat (3) @(posedge clk);
+        probe(1, 3, 64, 12, 1);
+        if (prepared_hit !== 1) $fatal(1, "Missing prepared plan");
+        early_path = selected_resident;
+        probe(0, 0, 0, 0, 0);
+        configure(1, 64, 12);
+        configure(0, 64, 12);  // Disabling overlap invalidates the same key.
+        probe(1, 3, 64, 12, 0);
+        @(negedge clk);
+        cmd_valid = 0;
+        @(posedge clk);
+        if (dispatch !== 1 || prepared_hit !== 0 || $isunknown(early_path)
+            || selected_resident !== early_path)
+            $fatal(1, "Early and serial lookups disagree");
+        probe(0, 0, 0, 0, 0);
+        configure(1, 64, 12);
+        probe(0, 0, 0, 0, 0);
+        probe(1, 3, 64, 12, 0);  // Reset discarded the prepared plan.
+        probe(0, 0, 0, 0, 0);
+        configure(1, 0, 4);
         probe(1, 3, 0, 4, 0);  // Empty command leaves the selector idle.
         for (integer n = 1; n <= 64; n = n*64) begin
             probe(1, 2, n[7:0], 0, 1);
             rule_path = selected_resident;
             probe(0, 0, 0, 0, 0);
+            configure(1, n[7:0], 0);
             probe(1, 3, n[7:0], 0, 1);
-            if ($isunknown(rule_path) || selected_resident !== rule_path)
+            if (prepared_hit !== 0 || $isunknown(rule_path) || selected_resident !== rule_path)
                 $fatal(1, "Unknown latency did not fall back to the rule");
             probe(0, 0, 0, 0, 0);
         end
@@ -115,7 +158,7 @@ module tb_dot64_select;
             mem_rsp_valid = beats_left != 0 && cycles >= due;
             mem_rsp_data = mem_rsp_valid ? memory[word_index] : 'x;
             @(posedge clk);
-            if (cmd_ready !== cmd_valid || $isunknown(dispatch)
+            if (cmd_ready !== cmd_valid || $isunknown(dispatch) || prepared_hit !== 0
                 || dispatch !== (dut.engine.cmd_valid && dut.engine.cmd_ready))
                 $fatal(1, "Bad handshake at case %0d cycle %0d", case_id, cycles);
             if (dispatch) begin
@@ -188,7 +231,7 @@ module tb_dot64_select;
         end
         $fclose(fd);
         $fclose(csv);
-        $display("PASS: reset during lookup, empty command and unknown-latency fallback");
+        $display("PASS: prelookup, reconfiguration, reset, empty command and fallback");
         $display("PASS: %0d holdout cases, %0d batches, %0d dots matched Python", cases, cases*8, dots);
         $finish;
     end

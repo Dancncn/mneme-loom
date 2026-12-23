@@ -1,8 +1,11 @@
 PYTHON ?= python3
+RISCV_PREFIX ?= riscv64-unknown-elf-
+SELECT_RTL = rtl/dot64.sv rtl/dot64_mem.sv rtl/dot64_select.sv
+SOC_RTL = $(SELECT_RTL) rtl/loom_mmio.sv rtl/loom_soc.sv vendor/picorv32/picorv32.v
 
-.PHONY: test model-test sim vectors measure bench plans select
+.PHONY: test model-test sim vectors measure bench plans holdout select firmware system crosscheck
 
-test: model-test sim bench select
+test: model-test sim bench select system
 
 model-test:
 	$(PYTHON) -m unittest discover -s tests -v
@@ -25,9 +28,32 @@ bench: measure
 plans: measure
 	$(PYTHON) -m model.plans build/measurements.csv build/plans.svh
 
-select: plans
+holdout:
 	$(PYTHON) -m model.holdout build/holdout.txt
-	iverilog -g2012 -Wall -Ibuild -s tb_dot64_select -o build/tb_dot64_select.vvp \
-		rtl/dot64.sv rtl/dot64_mem.sv rtl/dot64_select.sv tb/tb_dot64_select.sv
+
+select: plans holdout
+	iverilog -g2012 -Wall -Ibuild -s tb_dot64_select -o build/tb_dot64_select.vvp $(SELECT_RTL) tb/tb_dot64_select.sv
 	vvp build/tb_dot64_select.vvp
 	$(PYTHON) -m bench.selection build/measurements.csv build/selection.csv
+
+firmware:
+	mkdir -p build
+	$(RISCV_PREFIX)as -march=rv32i -mabi=ilp32 -o build/main.o firmware/main.S
+	$(RISCV_PREFIX)ld -m elf32lriscv -Ttext=0 -e _start -o build/firmware.elf build/main.o
+	$(RISCV_PREFIX)objcopy -j .text -O verilog --verilog-data-width=4 build/firmware.elf build/firmware.hex
+
+system: plans holdout firmware
+	iverilog -g2012 -Wall -Ibuild -s tb_loom_soc -o build/tb_loom_soc.vvp $(SOC_RTL) tb/tb_loom_soc.sv
+	vvp build/tb_loom_soc.vvp
+	$(PYTHON) -m bench.system build/measurements.csv build/system.csv
+
+# Keep the two simulators' output files separate for byte-for-byte comparison.
+crosscheck: system
+	mkdir -p build/verilator/build
+	cp build/firmware.hex build/holdout.txt build/verilator/build/
+	# Verilator's generated makefiles require a path without spaces.
+	set -e; obj=$$(mktemp -d /tmp/mneme-loom.XXXXXXXX); \
+		trap 'rm -rf -- "$$obj"' EXIT; \
+		verilator --binary --timing -Ibuild --top-module tb_loom_soc --Mdir "$$obj" $(SOC_RTL) tb/tb_loom_soc.sv; \
+		cd build/verilator && "$$obj/Vtb_loom_soc"
+	cmp build/system.csv build/verilator/build/system.csv

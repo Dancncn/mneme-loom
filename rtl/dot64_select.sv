@@ -4,6 +4,9 @@ module dot64_select (
     input  logic               clk,
     input  logic               rst_n,
 
+    // CONFIG and START share the command fields and are mutually exclusive.
+    input  logic               cfg_valid,
+    input  logic               cfg_overlap,
     input  logic               cmd_valid,
     output logic               cmd_ready,
     input  logic         [1:0] cmd_policy,
@@ -24,6 +27,7 @@ module dot64_select (
     output logic               mac_fire,
     output logic               preloading,
     output logic               dispatch,
+    output logic               prepared_hit,
     output logic               selected_resident
 );
     `include "plans.svh"
@@ -43,28 +47,41 @@ module dot64_select (
     assign slot          = cmd_count >= 8'd16 ? 4'd15 : cmd_count[3:0] - 4'd1;
 
     logic engine_ready, engine_valid, request, pending;
+    logic prepared, hit, read_table;
+    logic [6:0] index, saved_index;
     logic saved_resident;
     logic [7:0] saved_count;
     logic [15:0] saved_a_base, saved_b_base;
 
+    assign index        = {cmd_first, latency_class, slot};
+    assign hit          = lookup && prepared && index == saved_index;
+    assign read_table   = lookup && cmd_count != 0 && (cfg_valid ? cfg_overlap : !hit);
     assign request      = cmd_valid && cmd_count != 0;
     assign cmd_ready    = engine_ready && !pending;
-    assign engine_valid = pending || (request && !lookup);
+    assign engine_valid = pending || (request && (!lookup || hit));
     assign dispatch     = engine_valid && engine_ready;
-    assign selected_resident = pending ? saved_resident :
+    assign prepared_hit = dispatch && !pending && hit;
+    assign selected_resident = (pending || hit) ? saved_resident :
                                (cmd_policy[1] ? rule_resident : cmd_policy[0]);
 
-    // The registered table read holds the complete command for one cycle.
-    // Only its valid bit needs a reset. The engine cancels in-flight work.
+    // One registered LUT read, either at CONFIG or at START. Each CONFIG
+    // replaces any earlier plan. Each START consumes it, including a no-op.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            pending <= 1'b0;
-        end else if (cmd_ready && request && lookup) begin
-            pending        <= 1'b1;
-            saved_resident <= PLAN_BITS[{cmd_first, latency_class, slot}];
-            saved_count    <= cmd_count;
-            saved_a_base   <= cmd_a_base;
-            saved_b_base   <= cmd_b_base;
+            pending  <= 1'b0;
+            prepared <= 1'b0;
+        end else if (cmd_ready && (cfg_valid || cmd_valid)) begin
+            prepared <= cfg_valid && read_table;
+            pending  <= cmd_valid && read_table;
+            if (read_table) begin
+                saved_resident <= PLAN_BITS[index];
+                saved_index    <= index;
+                if (cmd_valid) begin
+                    saved_count  <= cmd_count;
+                    saved_a_base <= cmd_a_base;
+                    saved_b_base <= cmd_b_base;
+                end
+            end
         end else if (dispatch) begin
             pending <= 1'b0;
         end
