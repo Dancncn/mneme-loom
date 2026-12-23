@@ -53,4 +53,4 @@ cat build/synth/resources.csv
 2. [网表测试](../synth/verify.py)分别使用通用门级网表和 Xilinx 原语仿真库，重放 136 组 Python 点积向量、复位与停顿测试、监测器边界测试，以及[四种配置](../tb/tb_plan_cost.sv)各 5 批共 40 笔点积。
 3. [整机测试](../tb/tb_gate_soc.sv)让 PicoRV32 从 ROM 执行固件，在四种策略下完成 7 批、14 笔点积。逐项检查访存地址、路径、结果和发布值，并逐字节比较 `rtl.trace`、`generic.trace` 与 `xc7.trace`。例如 N=2、延迟为 4 拍、整批优先时，模板提前查询让下发从第 30 拍移到第 29 拍，首次发布从第 117 拍移到第 116 拍，完成从第 208 拍移到第 207 拍。
 
-每个设计在 `build/synth/<设计名>/` 下保留综合脚本、日志、映射前的 `inferred.json`、通用门级连接表 `gates.json`、两套 Verilog 网表及各自的 JSON 统计。以上是零延迟功能仿真，尚未做布局布线或物理时序分析，无法据此确定最高主频、芯片面积和功耗。
+每个设计在 `build/synth/<设计名>/` 下保留综合脚本、日志、映射前的 `inferred.json`、通用门级连接表 `gates.json`、两套 Verilog 网表及各自的 JSON 统计。以上为零延迟功能仿真。关于标准单元面积和布局布线前的延迟估算，详见 [ASIC 综合与静态时序分析](asic.md)。

@@ -72,6 +72,15 @@ synth-test: synth vectors
 	vvp build/synth/rtl.vvp > build/synth/rtl.trace
 	$(PYTHON) synth/verify.py "$(XC7_CELLS)"
 
+.PHONY: asic asic-test
+asic: plans firmware
+	$(PYTHON) synth/asic.py $(SOC_RTL) synth/plan_cost.sv
+
+asic-test: asic vectors
+	iverilog -g2012 -Ibuild -s tb_gate_soc -o build/asic/rtl.vvp $(SOC_RTL) tb/tb_gate_soc.sv
+	vvp build/asic/rtl.vvp > build/asic/rtl.trace
+	$(PYTHON) synth/asic_verify.py
+
 # Keep the two simulators' output files separate for byte-for-byte comparison.
 crosscheck: system dynamic
 	mkdir -p build/verilator/build
