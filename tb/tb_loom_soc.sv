@@ -15,12 +15,27 @@ module tb_loom_soc;
     logic [31:0] memory [0:2047];
     integer expected [0:63];
     integer fd, csv, cases, case_id, uses, latency, dots = 0;
+    logic dynamic_mode;
+    logic [7:0] service [0:120*256-1];
+    logic [7:0] estimate, history [0:1];
+    integer trace_fd, scenario = 0;
+    read_latency monitor (.*);
 
     task automatic load_case;
-        integer j, i, base, value;
-        if ($fscanf(fd, "%d %d", uses, latency) != 2 || $isunknown(uses)
-            || $isunknown(latency) || uses < 1 || uses > 64 || latency < 1 || latency > 255)
+        integer j, i, base, value, setting;
+        if ($fscanf(fd, "%d %d", uses, setting) != 2 || $isunknown(uses)
+            || $isunknown(setting) || uses < 1 || uses > 64 || setting < 1
+            || setting > (dynamic_mode ? 3 : 255))
             $fatal(1, "Invalid case %0d", case_id);
+        if (dynamic_mode) begin
+            // The host retains only the preceding template job's estimate,
+            // independently for each objective. New scenarios start cold.
+            if (setting != scenario) begin
+                history[0] = 0;
+                history[1] = 0;
+            end
+            scenario = setting;
+        end else latency = setting;
         for (j = -1; j < uses; j = j + 1) begin
             base = j < 0 ? 0 : B_BASE + 64*j;
             if (j >= 0) begin
@@ -54,7 +69,12 @@ module tb_loom_soc;
         integer produced, reads, published, first_hw, last_hw;
         integer first_read, last_read, first_publish, last_publish;
         integer word_index, due, beats_left, read_bytes;
-        logic finished, resident, prepared;
+        integer blocked_cycles, delay_cycles;
+        logic [7:0] window;
+        logic finished, resident, prepared, tracing, fire, read_now, publish_now;
+        tracing = dynamic_mode && case_id == 0 && !first && variant == 2;
+        if (dynamic_mode && uses > 0)
+            latency = variant == 4 ? int'(history[first]) : 0;
         @(negedge clk);
         rst_n = 0;
         mem_req_ready = 0;
@@ -74,6 +94,7 @@ module tb_loom_soc;
         due = 0;
         beats_left = 0;
         read_bytes = 0;
+        blocked_cycles = 0;
         finished = 0;
         resident = 0;
         prepared = 0;
@@ -81,14 +102,31 @@ module tb_loom_soc;
             @(negedge clk);
             rst_n = 1;
             cycle = cycle + 1;
-            if (cycle > 512 + (256 + 8*(latency+4))*uses)
+            if (cycle > (dynamic_mode ? 8192 : 512 + (256 + 8*(latency+4))*uses))
                 $fatal(1, "Timeout: case %0d variant %0d, %0d results published",
                        case_id, variant, published);
             // One burst in flight. Four words return starting L edges after request.
             mem_req_ready = beats_left == 0;
+            delay_cycles = latency;
+            if (dynamic_mode && uses > 0) begin
+                // Same wall-clock schedule for every replay, independent of requests.
+                window = service[case_id*256 + (cycle-1)/32];
+                delay_cycles = int'(window[4:0]);
+                if ($isunknown(window) || delay_cycles == 0) $fatal(1, "Invalid service window");
+                if ((cycle-1)%32 < int'(window[7:5])) mem_req_ready = 0;
+            end
             mem_rsp_valid = beats_left != 0 && cycle >= due;
             mem_rsp_data = mem_rsp_valid ? memory[word_index] : 'x;
             @(posedge clk);
+            if (tracing) begin
+                fire = dut.accel.selector.engine.mac.in_valid && dut.accel.selector.engine.mac.in_ready;
+                read_now = result_read;
+                publish_now = publish;
+                $fwrite(trace_fd, "%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,",
+                        cycle, cfg_fire, start_fire, dispatch, mem_req_valid, mem_req_ready,
+                        mem_rsp_valid, fire, fire ? int'(dut.accel.selector.engine.mac.in_a) : 0,
+                        fire ? int'(dut.accel.selector.engine.mac.in_b) : 0);
+            end
             if ((^{cfg_fire, start_fire, dispatch, result_read, publish, done, mem_req_valid}) === 1'bx)
                 $fatal(1, "Unknown control at case %0d cycle %0d", case_id, cycle);
             if (cfg_fire) begin
@@ -108,14 +146,17 @@ module tb_loom_soc;
                 dispatch_cycle = cycle;
                 resident = selected_resident;
                 prepared = prepared_hit;
+                if (prepared != (variant == 4 && latency != 0))
+                    $fatal(1, "Wrong lookup state in case %0d", case_id);
             end
+            if (mem_req_valid && !mem_req_ready) blocked_cycles = blocked_cycles + 1;
             if (mem_req_valid && mem_req_ready) begin
                 if (dispatch_cycle == 0 || $isunknown(mem_req_addr) || mem_req_addr[3:0] != 0
                     || (mem_req_addr >= 64 && mem_req_addr < B_BASE[15:0])
                     || int'(mem_req_addr) >= B_BASE + 64*uses)
                     $fatal(1, "Unexpected burst at byte %h", mem_req_addr);
                 word_index = int'(mem_req_addr) / 4;
-                due = cycle + latency;
+                due = cycle + delay_cycles;
                 beats_left = 4;
             end
             if (mem_rsp_valid) begin
@@ -134,6 +175,9 @@ module tb_loom_soc;
             finished = done;
             if (done && dut.cpu_wdata !== 32'd1) $fatal(1, "Bad DONE value");
             #1;
+            if (tracing)
+                $fdisplay(trace_fd, "%0d,%0d,%0d,%0d,%0d,%0d", dut.accel.selector.engine.mac.acc,
+                          out_valid, out_sum, read_now, publish_now, finished);
             if (trap !== 0 || fault !== 0 || $isunknown(out_valid))
                 $fatal(1, "Case %0d cycle %0d: trap=%b fault=%b valid=%b",
                        case_id, cycle, trap, fault, out_valid);
@@ -146,35 +190,54 @@ module tb_loom_soc;
                    case_id, produced, reads, published, read_bytes);
         if (uses > 0) begin
             dots = dots + published;
-            $fdisplay(csv, "%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d",
+            $fwrite(csv, "%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d",
                       case_id, latency, uses, first, variant, resident, prepared,
                       cfg_cycle, start_cycle, dispatch_cycle, first_hw, last_hw,
                       first_read, last_read, first_publish, last_publish, cycle, read_bytes);
+            if (dynamic_mode) begin
+                if ($isunknown(estimate) || estimate == 0) $fatal(1, "Missing latency estimate");
+                if (variant == 4) history[first] = estimate;
+                $fwrite(csv, ",%0d,%0d,%0d", scenario, estimate, blocked_cycles);
+            end
+            $fdisplay(csv);
         end
     endtask
 
     initial begin
+        dynamic_mode = $test$plusargs("dynamic");
         case_id = -1;
         uses = 0;
         latency = 4;
         run_job(0, 4);  // Empty command: firmware must reach DONE without a read.
-        fd = $fopen("build/holdout.txt", "r");
-        if (fd == 0) $fatal(1, "Cannot open build/holdout.txt");
-        if ($fscanf(fd, "%d", cases) != 1 || $isunknown(cases) || cases < 1)
+        if (dynamic_mode) begin
+            $readmemh("build/service.hex", service);
+            fd = $fopen("build/dynamic.txt", "r");
+            csv = $fopen("build/dynamic.csv", "w");
+            trace_fd = $fopen("build/trace.csv", "w");
+            if (trace_fd == 0) $fatal(1, "Cannot write trace");
+            $fdisplay(trace_fd, "cycle,cfg,start,dispatch,req_valid,req_ready,rsp_valid,mac_fire,a,b,acc,out_valid,out_sum,result_read,publish,done");
+        end else begin
+            fd = $fopen("build/holdout.txt", "r");
+            csv = $fopen("build/system.csv", "w");
+        end
+        if (fd == 0 || csv == 0) $fatal(1, "Cannot open workload or output CSV");
+        if ($fscanf(fd, "%d", cases) != 1 || $isunknown(cases) || cases < 1
+            || (dynamic_mode && cases > 120))
             $fatal(1, "Invalid case count");
-        csv = $fopen("build/system.csv", "w");
-        if (csv == 0) $fatal(1, "Cannot write build/system.csv");
-        $fdisplay(csv, "case_id,latency,uses,first,variant,resident,prepared,cfg_cycle,start_cycle,dispatch_cycle,first_hw,last_hw,first_read,last_read,first_publish,last_publish,done_cycle,read_bytes");
+        $fwrite(csv, "case_id,latency,uses,first,variant,resident,prepared,cfg_cycle,start_cycle,dispatch_cycle,first_hw,last_hw,first_read,last_read,first_publish,last_publish,done_cycle,read_bytes");
+        if (dynamic_mode) $fwrite(csv, ",scenario,estimate,blocked_cycles");
+        $fdisplay(csv);
         for (case_id = 0; case_id < cases; case_id = case_id + 1) begin
             load_case();
             for (integer f = 0; f < 2; f = f + 1)
                 for (integer v = 0; v < 5; v = v + 1)
-                    run_job(f[0], v);
+                    if (!dynamic_mode || v != 3) run_job(f[0], v);
         end
         $fclose(fd);
         $fclose(csv);
+        if (dynamic_mode) $fclose(trace_fd);
         $display("PASS: PicoRV32 empty job, %0d measured jobs, %0d results read and published",
-                 cases*10, dots);
+                 cases*(dynamic_mode ? 8 : 10), dots);
         $finish;
     end
 endmodule

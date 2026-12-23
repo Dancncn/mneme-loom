@@ -1,11 +1,11 @@
 PYTHON ?= python3
 RISCV_PREFIX ?= riscv64-unknown-elf-
 SELECT_RTL = rtl/dot64.sv rtl/dot64_mem.sv rtl/dot64_select.sv
-SOC_RTL = $(SELECT_RTL) rtl/loom_mmio.sv rtl/loom_soc.sv vendor/picorv32/picorv32.v
+SOC_RTL = $(SELECT_RTL) rtl/loom_mmio.sv rtl/loom_soc.sv rtl/read_latency.sv vendor/picorv32/picorv32.v
 
-.PHONY: test model-test sim vectors measure bench plans holdout select firmware system crosscheck
+.PHONY: test model-test sim vectors measure bench plans holdout select firmware soc-build system crosscheck dynamic monitor
 
-test: model-test sim bench select system
+test: model-test sim bench select system dynamic
 
 model-test:
 	$(PYTHON) -m unittest discover -s tests -v
@@ -42,18 +42,32 @@ firmware:
 	$(RISCV_PREFIX)ld -m elf32lriscv -Ttext=0 -e _start -o build/firmware.elf build/main.o
 	$(RISCV_PREFIX)objcopy -j .text -O verilog --verilog-data-width=4 build/firmware.elf build/firmware.hex
 
-system: plans holdout firmware
+soc-build: plans firmware
 	iverilog -g2012 -Wall -Ibuild -s tb_loom_soc -o build/tb_loom_soc.vvp $(SOC_RTL) tb/tb_loom_soc.sv
+
+system: soc-build holdout
 	vvp build/tb_loom_soc.vvp
 	$(PYTHON) -m bench.system build/measurements.csv build/system.csv
 
+monitor:
+	mkdir -p build
+	iverilog -g2012 -Wall -s tb_read_latency -o build/tb_read_latency.vvp rtl/read_latency.sv tb/tb_read_latency.sv
+	vvp build/tb_read_latency.vvp
+
+dynamic: soc-build monitor
+	$(PYTHON) -m model.dynamic
+	vvp build/tb_loom_soc.vvp +dynamic
+	$(PYTHON) -m bench.dynamic
+
 # Keep the two simulators' output files separate for byte-for-byte comparison.
-crosscheck: system
+crosscheck: system dynamic
 	mkdir -p build/verilator/build
-	cp build/firmware.hex build/holdout.txt build/verilator/build/
+	cp build/firmware.hex build/holdout.txt build/dynamic.txt build/service.hex build/verilator/build/
 	# Verilator's generated makefiles require a path without spaces.
 	set -e; obj=$$(mktemp -d /tmp/mneme-loom.XXXXXXXX); \
 		trap 'rm -rf -- "$$obj"' EXIT; \
 		verilator --binary --timing -Ibuild --top-module tb_loom_soc --Mdir "$$obj" $(SOC_RTL) tb/tb_loom_soc.sv; \
-		cd build/verilator && "$$obj/Vtb_loom_soc"
+		cd build/verilator && "$$obj/Vtb_loom_soc" && "$$obj/Vtb_loom_soc" +dynamic
 	cmp build/system.csv build/verilator/build/system.csv
+	cmp build/dynamic.csv build/verilator/build/dynamic.csv
+	cmp build/trace.csv build/verilator/build/trace.csv
