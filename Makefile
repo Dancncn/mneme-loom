@@ -3,7 +3,7 @@ RISCV_PREFIX ?= riscv64-unknown-elf-
 SELECT_RTL = rtl/dot64.sv rtl/dot64_mem.sv rtl/dot64_select.sv
 SOC_RTL = $(SELECT_RTL) rtl/loom_mmio.sv rtl/loom_soc.sv vendor/picorv32/picorv32.v
 
-.PHONY: test model-test sim vectors measure bench plans holdout select firmware system crosscheck
+.PHONY: test model-test sim vectors measure bench plans holdout select firmware system crosscheck area area-soc
 
 test: model-test sim bench select system
 
@@ -57,3 +57,13 @@ crosscheck: system
 		verilator --binary --timing -Ibuild --top-module tb_loom_soc --Mdir "$$obj" $(SOC_RTL) tb/tb_loom_soc.sv; \
 		cd build/verilator && "$$obj/Vtb_loom_soc"
 	cmp build/system.csv build/verilator/build/system.csv
+
+# Generic gate counts. Yosys maps to technology-independent cells, so the totals
+# say nothing about a specific library, but they bound the design's magnitude.
+area: plans
+	yosys -p "read_verilog -sv -Ibuild $(SELECT_RTL); synth -top dot64_select -flatten; stat" \
+		| awk '/=== dot64_select ===/{n++} /^End of script/{exit} n==2'
+
+area-soc: plans
+	yosys -p "read_verilog -sv -Ibuild $(SOC_RTL); synth -top loom_soc -flatten; stat" \
+		| awk '/=== loom_soc ===/{n++} /^End of script/{exit} n==2'
