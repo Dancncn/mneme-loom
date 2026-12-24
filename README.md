@@ -51,6 +51,8 @@ make system
 | `make sim` | 对照 Python 验证串行点积 | `build/vectors.txt` |
 | `make synth` | 用 Yosys 综合并统计资源 | `build/synth/resources.csv` |
 | `make synth-test` | 综合、验证监测器等价性并仿真两种网表 | `build/synth/*.trace`、`build/synth/equiv.log` |
+| `make physical` | 整机放置、时钟树、布线、寄生提取与验证 | `build/physical/loom_soc.gds`、`build/physical/timing.csv` |
+| `make physical-drc` | 在最终 GDSII 上独立检查后端几何和网格 | `build/physical/layout.lyrdb` |
 | `make asic` | 映射 SKY130 HD 标准单元并在三种工况下分析时序 | `build/asic/timing.csv` |
 | `make asic-test` | 重跑 ASIC 分析，检查时序报告与标准单元网表功能 | `build/asic/mapped.trace`、各设计的 `*.rpt` |
 
@@ -84,6 +86,14 @@ Icarus Verilog 12.0 与 Verilator 5.032 对固定延迟的 1,200 批和动态延
 仿真计入 CPU 启动、指令执行、命令下发、外存传输、SRAM 预装、计算和结果回读。任务描述符及输入向量在计时前已放入模型，指令与数据端口独立。以上结果以时钟周期计，实际耗时还取决于物理实现的时钟频率。详见[测试负载、时间线与复现方法](docs/system.md)。
 
 ## 硬件资源
+
+### OpenROAD 物理版图
+
+![Mneme Loom 整机布线图与中心区域放大图](docs/layout.jpg)
+
+PicoRV32 与点积加速器已在 SKY130 HD 平台完成放置、时钟树综合和详细布线。版图外框为 **627.88 × 627.88 µm**，不含完整 I/O 环与焊盘。图中左侧为整机，右侧为白框区域的六倍放大图。
+
+提取布线寄生参数后，同一份版图在三个标准单元工况下均满足 20 MHz 的建立与保持时间要求。慢工况的建立余量从布线前的 8.118 ns 降至 **4.568 ns**。最慢路径仍到达点积累加器的最高位。OpenROAD 最终报告布线违规和天线违规均为零，供电与地线连通。结果用于布局布线研究，尚未流片签核。详见[物理实现、工况对照与复现命令](docs/physical.md)。
 
 ### ASIC 标准单元与时序
 

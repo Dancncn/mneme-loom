@@ -8,6 +8,10 @@ module tb_gate_soc;
     logic cfg_fire, start_fire, dispatch, selected_resident, prepared_hit;
     logic trap, fault, out_valid, result_read, publish, done;
     logic signed [31:0] out_sum, publish_data;
+`ifdef ROUTED
+    supply0 VSS;
+    supply1 VDD;
+`endif
     loom_soc dut (.*);
     always #5 clk <= ~clk;
 

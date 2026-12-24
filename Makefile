@@ -1,6 +1,8 @@
 PYTHON ?= python3
 RISCV_PREFIX ?= riscv64-unknown-elf-
 XC7_CELLS ?= /usr/share/yosys/xilinx/cells_sim.v
+OPENROAD ?= openroad
+LAYOUT_PYTHON ?= $(PYTHON)
 SELECT_RTL = rtl/dot64.sv rtl/dot64_mem.sv rtl/dot64_select.sv
 SOC_RTL = $(SELECT_RTL) rtl/loom_mmio.sv rtl/loom_soc.sv rtl/read_latency.sv vendor/picorv32/picorv32.v
 
@@ -80,6 +82,25 @@ asic-test: asic vectors
 	iverilog -g2012 -Ibuild -s tb_gate_soc -o build/asic/rtl.vvp $(SOC_RTL) tb/tb_gate_soc.sv
 	vvp build/asic/rtl.vvp > build/asic/rtl.trace
 	$(PYTHON) synth/asic_verify.py
+
+.PHONY: physical physical-check physical-export physical-drc
+physical: asic-test
+	$(PYTHON) physical/fetch.py
+	yosys -ql build/physical/ties.log physical/ties.ys
+	cd build/physical && OPENROAD="$(OPENROAD)" sh ../../physical/flow.sh
+	$(MAKE) physical-export
+	$(MAKE) physical-check
+
+# Replay checks and GDSII export on the routed database without routing again.
+physical-check:
+	OPENROAD="$(OPENROAD)" $(PYTHON) physical/check.py
+
+physical-export:
+	$(LAYOUT_PYTHON) physical/gds.py
+	$(LAYOUT_PYTHON) physical/render.py
+
+physical-drc:
+	$(LAYOUT_PYTHON) physical/drc.py
 
 # Keep the two simulators' output files separate for byte-for-byte comparison.
 crosscheck: system dynamic
