@@ -1,0 +1,8 @@
+# Reuse the ASIC export, but drive constants from physical tie cells.
+read_json build/asic/loom_soc/buffered.json
+hierarchy -check -top loom_soc
+rename -wire -suffix _reg t:sky130_fd_sc_hd__*dfxtp*
+hilomap -hicell sky130_fd_sc_hd__conb_1 HI -locell sky130_fd_sc_hd__conb_1 LO
+clean -purge
+check -assert -mapped
+write_verilog -simple-lhs -noattr -noexpr -nodec build/physical/linked.v

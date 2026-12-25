@@ -1,0 +1,10 @@
+# Check identical state updates and outputs for both implementations.
+read_verilog -sv rtl/read_latency.sv
+copy read_latency shift
+chparam -set SHIFT_ADD 1 shift
+proc
+opt_clean
+equiv_make read_latency shift equiv
+hierarchy -top equiv
+equiv_simple
+equiv_status -assert
