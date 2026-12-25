@@ -43,7 +43,8 @@ firmware:
 	mkdir -p build
 	$(RISCV_PREFIX)as -march=rv32i -mabi=ilp32 -o build/main.o firmware/main.S
 	$(RISCV_PREFIX)ld -m elf32lriscv -Ttext=0 -e _start -o build/firmware.elf build/main.o
-	$(RISCV_PREFIX)objcopy -j .text -O verilog --verilog-data-width=4 build/firmware.elf build/firmware.hex
+	$(RISCV_PREFIX)objcopy -j .text -O binary build/firmware.elf build/firmware.bin
+	$(PYTHON) firmware/image.py build/firmware.bin build/firmware.hex
 
 soc-build: plans firmware
 	iverilog -g2012 -Wall -Ibuild -s tb_loom_soc -o build/tb_loom_soc.vvp $(SOC_RTL) tb/tb_loom_soc.sv
