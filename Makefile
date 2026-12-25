@@ -6,7 +6,7 @@ LAYOUT_PYTHON ?= $(PYTHON)
 SELECT_RTL = rtl/dot64.sv rtl/dot64_mem.sv rtl/dot64_select.sv
 SOC_RTL = $(SELECT_RTL) rtl/loom_mmio.sv rtl/loom_soc.sv rtl/read_latency.sv vendor/picorv32/picorv32.v
 
-.PHONY: test model-test sim vectors measure bench plans holdout select firmware soc-build system crosscheck dynamic monitor
+.PHONY: test model-test sim vectors measure bench plans holdout select firmware soc-build system crosscheck dynamic monitor area area-soc
 
 test: model-test sim bench select system dynamic
 
@@ -114,3 +114,13 @@ crosscheck: system dynamic
 	cmp build/system.csv build/verilator/build/system.csv
 	cmp build/dynamic.csv build/verilator/build/dynamic.csv
 	cmp build/trace.csv build/verilator/build/trace.csv
+
+# Generic gate counts. Yosys maps to technology-independent cells, so the totals
+# say nothing about a specific library, but they bound the design's magnitude.
+area: plans
+	yosys -p "read_verilog -sv -Ibuild $(SELECT_RTL); synth -top dot64_select -flatten; stat" \
+		| awk '/=== dot64_select ===/{n++} /^End of script/{exit} n==2'
+
+area-soc: plans
+	yosys -p "read_verilog -sv -Ibuild $(SOC_RTL); synth -top loom_soc -flatten; stat" \
+		| awk '/=== loom_soc ===/{n++} /^End of script/{exit} n==2'
