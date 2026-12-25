@@ -6,7 +6,7 @@ LAYOUT_PYTHON ?= $(PYTHON)
 SELECT_RTL = rtl/dot64.sv rtl/dot64_mem.sv rtl/dot64_select.sv
 SOC_RTL = $(SELECT_RTL) rtl/loom_mmio.sv rtl/loom_soc.sv rtl/read_latency.sv vendor/picorv32/picorv32.v
 
-.PHONY: test model-test sim vectors measure bench plans holdout select firmware soc-build system crosscheck dynamic monitor
+.PHONY: test model-test sim vectors measure bench plans policy holdout select firmware soc-build system crosscheck dynamic monitor
 
 test: model-test sim bench select system dynamic
 
@@ -30,6 +30,9 @@ bench: measure
 
 plans: measure
 	$(PYTHON) -m model.plans build/measurements.csv build/plans.svh
+
+policy: measure
+	$(PYTHON) -m bench.policy build/measurements.csv build/policy.json
 
 holdout:
 	$(PYTHON) -m model.holdout build/holdout.txt
