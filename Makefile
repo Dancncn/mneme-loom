@@ -6,7 +6,7 @@ LAYOUT_PYTHON ?= $(PYTHON)
 SELECT_RTL = rtl/dot64.sv rtl/dot64_mem.sv rtl/dot64_select.sv
 SOC_RTL = $(SELECT_RTL) rtl/loom_mmio.sv rtl/loom_soc.sv rtl/read_latency.sv vendor/picorv32/picorv32.v
 
-.PHONY: test model-test sim vectors measure bench plans holdout select firmware soc-build system crosscheck dynamic monitor area area-soc
+.PHONY: test model-test sim vectors measure bench plans policy holdout select firmware soc-build system crosscheck dynamic monitor area area-soc
 
 test: model-test sim bench select system dynamic
 
@@ -31,6 +31,9 @@ bench: measure
 plans: measure
 	$(PYTHON) -m model.plans build/measurements.csv build/plans.svh
 
+policy: measure
+	$(PYTHON) -m bench.policy build/measurements.csv build/policy.json
+
 holdout:
 	$(PYTHON) -m model.holdout build/holdout.txt
 
@@ -43,7 +46,8 @@ firmware:
 	mkdir -p build
 	$(RISCV_PREFIX)as -march=rv32i -mabi=ilp32 -o build/main.o firmware/main.S
 	$(RISCV_PREFIX)ld -m elf32lriscv -Ttext=0 -e _start -o build/firmware.elf build/main.o
-	$(RISCV_PREFIX)objcopy -j .text -O verilog --verilog-data-width=4 build/firmware.elf build/firmware.hex
+	$(RISCV_PREFIX)objcopy -j .text -O binary build/firmware.elf build/firmware.bin
+	$(PYTHON) firmware/image.py build/firmware.bin build/firmware.hex
 
 soc-build: plans firmware
 	iverilog -g2012 -Wall -Ibuild -s tb_loom_soc -o build/tb_loom_soc.vvp $(SOC_RTL) tb/tb_loom_soc.sv
