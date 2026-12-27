@@ -3,7 +3,7 @@ import unittest
 
 from bench.simulate import TABLE, Setup, boot_image, memory_image, predict, select
 from model.encoding import GUARD, Session, bucket_of, decode, plan_word, service_class
-from model.engine import Plan, run_query
+from model.engine import Device, Plan, run_query
 from model.retrieval import BEAT, SHAPES, Query, Shape, corpus, exhaustive, search, top, trace
 from model.scheduler import encode_table, load_cycles
 
@@ -43,6 +43,36 @@ class Retrieval(unittest.TestCase):
         self.assertLessEqual(sum(s.lists for s in SHAPES), 512)
         collections, _ = corpus(SHAPES[:1])
         self.assertEqual(boot_image(collections, Setup())[-1], 0)
+
+
+class BackgroundLoading(unittest.TestCase):
+    def device(self, background, gap):
+        collections, base = corpus((Shape(64, 2000, 8, 2, 5),), 3)
+        first = collections[0].centroid_base // 16
+        device = Device(collections, {0: list(range(first + 40, first + 60))},
+                        background=background)
+        device.command_end = 5000
+        device.session(0, Plan(4, 16), 28, 30, 2, 0)
+        queries, _ = trace(collections, 2, 1, base, mix=(1,), service=((30, 2),) * 2)
+        opened = device.command_end
+        bell, fire = device.query(queries[0], gap)[:2]
+        return device, fire - bell, queries[1], opened
+
+    def test_a_query_waits_for_at_most_two_pages(self):
+        eager, eager_wait, _, _ = self.device(False, 100)
+        lazy, wait, following, _ = self.device(True, 100)
+        self.assertGreater(eager_wait, 400)
+        self.assertLess(wait, 2 * (16 * 2 + 2) + 40)
+        self.assertEqual(len(eager.tags), 20)
+        self.assertTrue(lazy.pending)
+        lazy.query(following, 5000)                  # Loading resumes in the next gap.
+        self.assertFalse(lazy.pending)
+        self.assertEqual(set(lazy.tags.values()), set(eager.tags.values()))
+
+    def test_a_long_gap_hides_the_whole_load(self):
+        for background in (False, True):
+            device, wait, _, _ = self.device(background, 5000)
+            self.assertEqual((wait, len(device.tags)), (16, 20))
 
 
 class Formats(unittest.TestCase):

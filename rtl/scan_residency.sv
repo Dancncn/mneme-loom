@@ -1,7 +1,8 @@
 `timescale 1ns/1ps
 
 // Page directory for the corpus pages held on chip, plus the three ways its
-// contents change. A session loads a stored template. Idle time swaps in pages
+// contents change. A session loads a stored template, all at once or, in background
+// mode, whenever no command is waiting. Idle time swaps in pages
 // the last query missed when they are used more often than a resident page. The
 // end of a session can write the pages it used back as that signature's template.
 // Contents never change while a query runs.
@@ -20,6 +21,8 @@ module scan_residency (
     input  logic              query_start,
     input  logic              abort,         // A command arrived, drop idle work.
     input  logic              engine_idle,
+    input  logic              background,    // Loading yields to a waiting command.
+    input  logic              waiting,       // A session or query wants to start.
     input  logic              learn,
     input  logic              save,
     output logic              quiet,         // A session or a query may start.
@@ -42,7 +45,8 @@ module scan_residency (
     localparam FIRST = 4;                    // Frames 0..3 buffer streamed bursts.
     localparam MARGIN = 7;                   // Extra uses a page needs to replace another.
     typedef enum logic [3:0] {
-        IDLE, INIT, KEEP, LOAD, SETTLE, POP, COUNT, SCAN, DECIDE, REQUEST, FILL, SAVE, STORE
+        IDLE, INIT, KEEP, LOAD, SETTLE, POP, COUNT, SCAN, DECIDE, REQUEST, FILL, SAVE, STORE,
+        RESUME
     } state_t;
     state_t state;
 
@@ -122,17 +126,25 @@ module scan_residency (
     logic [3:0] outstanding;
     logic [3:0] beat;
     logic fire, page_done, load_step;
-    assign req_valid = rst_n && ((state == LOAD && !look_hit[2] && !outstanding[3])
+    // A background load keeps two page bursts in flight. That covers the latency
+    // and bounds how long a query waits. An offered request is never withdrawn.
+    logic load_pending, held, stop, room;
+    logic [5:0] load_index;
+    assign stop      = background && waiting && !held;
+    assign room      = background ? outstanding < 4'd2 : !outstanding[3];
+    assign req_valid = rst_n && ((state == LOAD && !look_hit[2] && room && !stop)
                                   || state == REQUEST);
     assign req_page  = state == LOAD ? tmpl_q : candidate;
     assign fire      = req_valid && req_ready;
     assign fill_addr = {target[target_rd], beat};
     assign page_done = rsp_valid && outstanding != 0 && beat == 4'd15;
-    assign load_step = state == LOAD && (look_hit[2] || fire);
+    assign load_step = state == LOAD && !stop && (look_hit[2] || fire);
 
     logic interrupt;
     assign interrupt = session || abort;
-    assign quiet = rst_n && !(state == INIT || state == KEEP || state == LOAD || state == SETTLE
+    assign quiet = rst_n && !(state == INIT || state == KEEP
+                              || ((state == LOAD || state == SETTLE)
+                                  && !(background && outstanding == 0 && !held))
                               || state == REQUEST || state == FILL);
 
     logic [5:0] wanted, next_index;
@@ -149,6 +161,9 @@ module scan_residency (
         end else if (state == KEEP) begin
             tmpl_re = 1'b1;
             if (next_index == limit) tmpl_raddr = {active_sig, 5'd0};
+        end else if (state == RESUME) begin
+            tmpl_re = 1'b1;
+            tmpl_raddr = {active_sig, load_index[4:0]};
         end else if (load_step)
             tmpl_re = 1'b1;
     end
@@ -194,7 +209,9 @@ module scan_residency (
             log_wr <= '0; log_rd <= '0;
             target_wr <= '0; target_rd <= '0; outstanding <= '0; beat <= '0;
             save_pending <= 1'b0;
+            load_pending <= 1'b0; held <= 1'b0;
         end else begin
+            held <= req_valid && !req_ready;
             if (tmpl_we && len_we) len[tmpl_waddr[3:0]] <= tmpl_wdata[5:0];
 
             // Read, age, increment and write back one counter per page visit.
@@ -230,7 +247,8 @@ module scan_residency (
                     frame <= 5'(FIRST);
                     saved <= '0;
                     best_valid <= 1'b0;
-                    if (save_pending) state <= SAVE;
+                    if (load_pending) state <= RESUME;
+                    else if (save_pending) state <= SAVE;
                     else if (learn && log_rd != log_wr) state <= POP;
                 end
                 KEEP: begin
@@ -252,7 +270,17 @@ module scan_residency (
                         used[free_frame] <= 1'b1;
                     end
                     index <= next_index;
-                    if (next_index == limit) state <= SETTLE;
+                    load_index <= next_index;
+                    if (next_index == limit) begin
+                        load_pending <= 1'b0;
+                        state <= SETTLE;
+                    end
+                end else if (stop)
+                    state <= SETTLE;
+                // The template RAM needs a cycle to return the interrupted entry.
+                RESUME: begin
+                    index <= load_index;
+                    state <= LOAD;
                 end
                 SETTLE: if (outstanding == 0) state <= IDLE;
 
@@ -331,6 +359,8 @@ module scan_residency (
                 used <= '0;
                 index <= '0;
                 limit <= wanted;
+                load_index <= '0;
+                load_pending <= wanted != 0;
                 if (wanted != 0) state <= KEEP;
             end
         end

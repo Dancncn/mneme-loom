@@ -54,6 +54,8 @@ class Setup:
     table: dict = None            # table index -> plan word
     templates: dict = None        # signature -> pages, most valuable first
     guard: tuple = GUARD
+    contract: tuple = None        # (lag, rate) of the memory service, or None.
+    background: bool = False      # Loading yields to a waiting command.
 
 
 def boot_image(collections, setup: Setup) -> list:
@@ -92,8 +94,13 @@ def boot_image(collections, setup: Setup) -> list:
         if not 0 <= latency <= 255 or not 0 <= interval <= 15:
             raise ValueError("Guard exceeds its packed field width")
         write(0x2020 + 4 * i, interval << 8 | latency)
+    if setup.contract:
+        lag, rate = setup.contract
+        if not 0 <= lag < 4096 or not 0 < rate < 16:
+            raise ValueError("Contract exceeds its packed field width")
+        write(0x2030, 1 << 31 | rate << 16 | lag)
     write(0x2004, plan_word(setup.plan, setup.pages))
-    write(0x2000, setup.threshold << 8 | setup.learn << 2 | setup.policy)
+    write(0x2000, setup.threshold << 8 | setup.background << 3 | setup.learn << 2 | setup.policy)
     words.append(0)
     if len(words) > 4096:
         raise ValueError("Boot image exceeds the testbench buffer")
@@ -165,7 +172,8 @@ def select(setup: Setup, session: Session, measured) -> tuple:
 def predict(collections, sessions, setup, gap=2, first=None):
     """Model timestamps for a whole run. `first` is the measured first event, which
     fixes when configuration ended."""
-    device = Device(collections, setup.templates, setup.learn, gap, setup.guard)
+    device = Device(collections, setup.templates, setup.learn, gap, setup.guard,
+                    setup.background, setup.contract)
     if first is not None:
         device.idle_from = RESET_EDGES + COUNTER_ROWS
     first = first or {"bell": 0, "pop": 0}
@@ -185,6 +193,9 @@ def predict(collections, sessions, setup, gap=2, first=None):
             rows.append({"kind": "q", "bell": bell, "fire": fire, "last": last, "done": done,
                          "cost": cost, "resident": len(device.tags), "level": device.level,
                          "bound": device.bound})
+            # A refused query publishes its status before its probe returns.
+            if setup.contract and cost:
+                rows[-1]["late"] = cost.late
     return rows, device
 
 
@@ -206,6 +217,6 @@ def check(collections, sessions, events, results, rows=None):
     for i, (row, event) in enumerate(zip(rows or (), events)):
         if row["kind"] == "q" and (row["cost"] is None) != bool(event["status"] >> 31):
             raise ValueError(f"Command {i}: model and hardware disagree on rejection")
-        for key in ("kind", "bell", "fire", "last", "done", "level", "bound"):
+        for key in ("kind", "bell", "fire", "last", "done", "level", "bound", "late"):
             if key in row and row[key] != event[key]:
                 raise ValueError(f"Command {i} {key}: model {row}, simulation {event}")

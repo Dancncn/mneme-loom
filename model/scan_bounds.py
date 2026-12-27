@@ -129,6 +129,18 @@ def guarantee_bound(collection, guard, cases, gap=2) -> int:
                for plan in PLAN_SPACE if plan.lanes == 64 and not plan.grouped)
 
 
+def contract_bound(collection, plan: Plan, contract, cases) -> tuple[int, tuple]:
+    """Largest cost while the memory keeps its service contract (lag, rate).
+
+    Beat n requested at a(n) arrives no later than F(n) + lag, where
+    F(n) = max(a(n), F(n-1)) + rate. A memory with first-beat latency lag + rate,
+    beat spacing `rate` and no gap between bursts delivers at exactly these times.
+    Everything downstream is a max-plus recurrence, so earlier data never costs time.
+    """
+    lag, rate = contract
+    return upper_bound(collection, plan, (lag + rate, rate), cases, gap=0)
+
+
 def counterexample(collection, plan: Plan, guard, bound: int, samples: int, seed: int, gap=2):
     """Try to exceed `bound` inside the guard. Returns the offending case or None.
 

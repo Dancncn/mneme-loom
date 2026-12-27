@@ -18,6 +18,9 @@ QUERY_II = 2           # The encoder quantises 16 of 32 INT16 elements per cycle
 QUERY_WRITE = 4        # Last raw-query read to first legal read of the query store.
 
 
+LATE_LIMIT = 4095      # Saturation of the contract monitor's counters.
+
+
 class Plan(NamedTuple):
     depth: int         # Outstanding bursts, one buffer slot each.
     burst: int         # Beats per burst and per slot.
@@ -37,11 +40,12 @@ class Cost:
     scanned: int = 0           # Corpus beats through the array.
     centroid_done: int = 0
     visits: list = field(default_factory=list)
+    late: int = 0              # Largest lateness against the contract's rate.
     paired: bool = False       # Some burst had two beats, so spacing was measured.
 
 
 def run(shape, query_address, centroid_base, lists, plan, resident, latency, interval=1,
-        gap=2, latencies=None):
+        gap=2, latencies=None, rate=0):
     """Cost of one query. `lists` holds (base, count) in probe order.
 
     `resident` contains page numbers. `latencies`, when given, supplies one
@@ -56,10 +60,11 @@ def run(shape, query_address, centroid_base, lists, plan, resident, latency, int
     walk = 0                   # Cycle in which the fetcher finished its last step.
     ready = 0                  # Earliest next operand read.
     scan = 0                   # Cycle in which the scanner finished its last job.
+    promised = 0               # When the contract's reference server falls idle.
     draw = iter(latencies) if latencies is not None else None
 
     def job(base, beats, pushed, step, raw=False):
-        nonlocal bus, walk, ready, scan
+        nonlocal bus, walk, ready, scan, promised
         # A pushed job is visible one cycle later and loaded one cycle after that.
         cursor = max(pushed + 1, walk) + 1
         ready = max(ready, max(pushed + 1, scan) + 1)
@@ -86,6 +91,11 @@ def run(shape, query_address, centroid_base, lists, plan, resident, latency, int
                 delay = next(draw) if draw else latency
                 first = max(issue + delay, bus + gap)
                 bus = first + size * interval
+                start = max(issue, promised)
+                cost.late = min(LATE_LIMIT, max(
+                    cost.late, first - start - rate,
+                    first + (size - 1) * interval - start - size * rate))
+                promised = min(start + size * rate, issue + 1 + LATE_LIMIT)
                 walk = issue
                 cursor = issue + 1
                 scan = max(ready + (size - 1) * step,
@@ -145,11 +155,11 @@ def probe(q, collection) -> tuple[int, int | None]:
     return scan + 3, q.interval if size == 2 else None
 
 
-def run_query(collections, q, plan, resident, gap=2, latencies=None):
+def run_query(collections, q, plan, resident, gap=2, latencies=None, rate=0):
     c = collections[q.task]
     lists = [c.lists[p][:2] for p in q.probes]
     return run(c.shape, q.address, c.centroid_base, lists, plan, resident, q.latency,
-               q.interval, gap, latencies)
+               q.interval, gap, latencies, rate)
 
 
 # Firmware timing in clock cycles, fixed by the instruction sequence in
@@ -175,12 +185,18 @@ class Device:
     timing, so its timestamps can be compared one by one with the simulation.
     """
 
-    def __init__(self, collections, templates=None, learn=False, gap=2, guard=((112, 4),) * 4):
+    def __init__(self, collections, templates=None, learn=False, gap=2, guard=((112, 4),) * 4,
+                 background=False, contract=None):
         self.collections = collections
         self.templates = {k: list(v) for k, v in (templates or {}).items()}
         self.learn = learn
+        self.background = background
+        self.pending, self.keep = [], set()   # Template pages still to load.
+        self.load_at = None        # First cycle of the load that a session starts.
         self.gap = gap
         self.guard = guard
+        self.contract = contract   # (lag, rate) replaces the per-class guards.
+        self.late = None           # Lateness measured during the last query.
         self.measured = None, None  # Latency and beat spacing of the last query.
         self.certified, self.bound, self.level = False, 0, 3
         self.tags = {}             # frame -> page
@@ -210,10 +226,43 @@ class Device:
         self.bus = first + size * interval
         return first + (size - 1) * interval
 
+    def _place(self, page):
+        frames = [f for f in range(FIRST, FRAMES) if f not in self.tags] or \
+                 [f for f in range(FIRST, FRAMES) if f not in self.keep]
+        self.tags[frames[0]] = page
+        self.keep.add(frames[0])
+        self.used.add(frames[0])
+
+    def _load(self, cursor, bell, latency, interval, attempt):
+        """Background load, two pages in flight, until a command waits at `attempt`."""
+        ends = []
+        drained = cursor
+        while self.pending:
+            page = self.pending[0]
+            hit = page in self.tags.values()
+            step = cursor if hit or len(ends) < 2 else max(cursor, ends[-2] + 1)
+            if step >= attempt:
+                return max(attempt, drained)
+            self.pending.pop(0)
+            if not hit:
+                service = (latency, interval) if step >= bell else (self.latency, self.interval)
+                ends.append(self._burst(step, *service))
+                drained = ends[-1] + 1
+                self._place(page)
+            cursor = step + 1
+        settled = max(cursor, drained) + 1
+        return settled if settled <= attempt else max(attempt, drained)
+
     def _idle(self, bell, latency, interval, attempt, session):
         """Run saving and learning until a command presented at `attempt` fires."""
         t = self.idle_from
         frames = range(FIRST, FRAMES)
+        if self.pending and (self.load_at is not None or t + 1 < attempt):
+            t = self._load(t + 2 if self.load_at is None else self.load_at,
+                           bell, latency, interval, attempt)
+        elif self.pending:
+            t = max(t, attempt)    # The command arrives before the load resumes.
+        self.load_at = None
         while t < attempt:
             if self.save_at is not None and t > self.save_at:
                 saved, index, t = set(), 0, t + 1
@@ -293,6 +342,11 @@ class Device:
         if wanted:
             keep = {f for f, page in self.tags.items() if page in wanted}
             self.used |= keep
+            self.keep = keep
+        self.pending = []
+        if wanted and self.background:
+            self.pending, self.load_at = wanted, go + len(wanted) + 1
+        elif wanted:
             cursor, ends = go + len(wanted) + 1, []
             for page in wanted:
                 if page in self.tags.values():
@@ -301,11 +355,7 @@ class Device:
                 if len(ends) >= 8:
                     cursor = max(cursor, ends[-8] + 1)
                 ends.append(self._burst(cursor, latency, interval))
-                frames = [f for f in range(FIRST, FRAMES) if f not in self.tags] or \
-                         [f for f in range(FIRST, FRAMES) if f not in keep]
-                self.tags[frames[0]] = page
-                keep.add(frames[0])
-                self.used.add(frames[0])
+                self._place(page)
                 cursor += 1
             ready = max(cursor, ends[-1] + 1 if ends else 0) + 1
         self.idle_from = ready
@@ -332,6 +382,9 @@ class Device:
         if not (self.certified and self.sig >> 1 == task and 0 <= self.level < min(4, len(self.guard))
                 and 0 < self.bound <= deadline <= 65535):
             return False
+        if self.contract:
+            lag, rate = self.contract
+            return self.late is not None and 0 < rate <= 15 and self.late <= lag <= LATE_LIMIT
         latency, interval = self.measured
         limit, spacing = self.guard[self.level]
         return (latency is not None and 0 < latency <= limit <= 255
@@ -352,6 +405,9 @@ class Device:
                 cycles, spacing = probe(q, self.collections[q.task])
                 self.idle_from = fire + cycles
                 self.measured = q.latency, spacing
+                size, rate = probe_range(q, self.collections[q.task])[1], self._rate()
+                self.late = max(0, q.latency - rate,
+                                q.latency + (size - 1) * q.interval - size * rate)
         else:
             last, cost = self._run(q, fire)
         done = max(last, fire + START_TO_STATUS) + STATUS_TO_DONE
@@ -361,9 +417,14 @@ class Device:
         self.command_end = done
         return bell, fire, last, done, cost
 
+    def _rate(self):
+        return self.contract[1] if self.contract else 0
+
     def _run(self, q, fire):
         by_page = {page: f for f, page in self.tags.items()}
-        cost = run_query(self.collections, q, self.plan, by_page.keys(), self.gap)
+        cost = run_query(self.collections, q, self.plan, by_page.keys(), self.gap,
+                         rate=self._rate())
+        self.late = cost.late
         for page in cost.visits:
             self.counts[page % 2048] = ((self.queries >> 7) % 16, min(255, self._count(page) + 1))
             if page in by_page:

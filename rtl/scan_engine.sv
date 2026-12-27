@@ -35,7 +35,7 @@ module scan_engine (
     output logic          idle
 );
     // ---- Configuration -----------------------------------------------------
-    logic we_ctrl, we_fixed, we_session, we_deadline, we_start, we_save, we_scale, we_guard;
+    logic we_ctrl, we_fixed, we_session, we_deadline, we_start, we_save, we_scale, we_guard, we_contract;
     logic we_task, we_list, we_plan, we_template, we_length;
     assign we_ctrl     = cfg_we && cfg_addr == 15'h2000;
     assign we_fixed    = cfg_we && cfg_addr == 15'h2004;
@@ -45,6 +45,7 @@ module scan_engine (
     assign we_save     = cfg_we && cfg_addr == 15'h2018;
     assign we_scale    = cfg_we && cfg_addr == 15'h201c;
     assign we_guard    = cfg_we && cfg_addr[14:4] == 11'h202;
+    assign we_contract = cfg_we && cfg_addr == 15'h2030;
     assign we_task     = cfg_we && cfg_addr[14:6] == 9'h0c0;
     assign we_list     = cfg_we && cfg_addr[14:12] == 3'd4;
     assign we_plan     = cfg_we && cfg_addr[14:11] == 4'hA;
@@ -56,24 +57,35 @@ module scan_engine (
     // field a deadline is ever compared with.
     localparam logic [31:0] BASELINE = 32'h0000_0340; // Four 16-beat bursts, no pages.
     logic [1:0] policy;                      // 0 fixed, 1 threshold, 2 table.
-    logic learn;
+    logic learn, background;
     logic [7:0] threshold;
     logic [3:0][11:0] guard;                 // {beat spacing, latency} limit per class.
+    // Service contract: every beat arrives at most `lag` cycles after a server that
+    // works at one beat per `rate` cycles would have finished it.
+    logic contract;
+    logic [3:0] rate;
+    logic [11:0] lag;
     logic [1:0] plan_class;                  // Service class the plan was chosen for.
     logic [31:0] fixed_plan, plan, table_q;
     logic [15:0] deadline;
     logic [8:0] scale;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            policy <= '0; learn <= 1'b0; threshold <= '0;
+            policy <= '0; learn <= 1'b0; background <= 1'b0; threshold <= '0;
             fixed_plan <= BASELINE;
             deadline <= '0; scale <= 9'd128;
             guard <= '0;
+            contract <= 1'b0; rate <= '0; lag <= '0;
         end else begin
-            if (we_ctrl) {threshold, learn, policy} <= {cfg_wdata[15:8], cfg_wdata[2:0]};
+            if (we_ctrl) {threshold, background, learn, policy} <= {cfg_wdata[15:8], cfg_wdata[3:0]};
             if (we_fixed) fixed_plan <= {19'd0, cfg_wdata[12:0]};
             if (we_deadline) deadline <= |cfg_wdata[31:16] ? 16'd0 : cfg_wdata[15:0];
             if (we_scale) scale <= cfg_wdata[8:0];
+            if (we_contract) begin
+                contract <= cfg_wdata[31];
+                rate <= |cfg_wdata[30:20] || |cfg_wdata[15:12] ? 4'd0 : cfg_wdata[19:16];
+                lag <= cfg_wdata[11:0];
+            end
             if (we_guard) guard[cfg_addr[3:2]] <= |cfg_wdata[31:12] ? 12'd0 : cfg_wdata[11:0];
         end
     end
@@ -132,6 +144,8 @@ module scan_engine (
     logic [2:0] bucket;
     logic [1:0] service;
     logic latency_known, guard_ok, table_session;
+    logic served;                            // Contract monitor, see below.
+    logic [11:0] max_late;
     logic [9:0] scrub;
     logic valid_word;
     logic [11:0] limit;
@@ -157,7 +171,8 @@ module scan_engine (
     assign start_fire   = we_start && cfg_ready;
     assign session_go   = (session_fire && policy != 2'd2) || state == LOOKUP;
     assign limit        = guard[plan_class];
-    assign guard_ok     = latency_known && seen_latency != 0 && seen_latency <= limit[7:0]
+    assign guard_ok     = contract ? served && rate != 0 && max_late <= lag
+                          : latency_known && seen_latency != 0 && seen_latency <= limit[7:0]
                           && seen_interval != 0 && seen_interval <= {1'b0, limit[11:8]};
     // Signature bit 0 selects a topic profile within the same collection.
     assign reject       = cfg_wdata[31] && !(query_ok && table_session && policy == 2'd2
@@ -187,7 +202,7 @@ module scan_engine (
         else if (we_fixed)
             plan <= {19'd0, cfg_wdata[12:0]};
         if (session_fire) lookup_sig <= cfg_wdata[11:8];
-        if (!rst_n || we_ctrl || we_fixed || we_task || we_guard || we_plan || we_list || we_scale)
+        if (!rst_n || we_ctrl || we_fixed || we_task || we_guard || we_contract || we_plan || we_list || we_scale)
             table_session <= 1'b0;
         else if (session_fire)
             table_session <= policy == 2'd2 && cfg_wdata[29:12] == 0 && !cfg_wdata[31];
@@ -509,6 +524,35 @@ module scan_engine (
             push_job = late[late_rd[2:0]];
     end
 
+    // The contract monitor. `ahead` counts the cycles until the reference server has
+    // finished everything requested so far. It saturates, which can only make data
+    // look later than it is.
+    logic [15:0] now, lateness;
+    logic [11:0] ahead;
+    logic [12:0] ahead_next;
+    logic [7:0][15:0] due;                   // Reference finish of each slot's next beat.
+    assign lateness   = now - due[fill];
+    assign ahead_next = {1'b0, ahead} + 13'(fetch_size) * 13'(rate) - 13'd1;
+    always_ff @(posedge clk) begin
+        now <= !rst_n ? 16'd0 : now + 16'd1;
+        if (!rst_n || start_fire)
+            ahead <= '0;
+        else if (fetch_fire)
+            ahead <= ahead_next[12] ? 12'hfff : ahead_next[11:0];
+        else if (ahead != 0)
+            ahead <= ahead - 12'd1;
+        if (!rst_n || state == OPEN || state == PROBE) begin
+            served <= 1'b0;
+            max_late <= '0;
+        end else if (stream_beat) begin
+            served <= 1'b1;
+            if (!lateness[15] && lateness > {4'd0, max_late})
+                max_late <= |lateness[14:12] ? 12'hfff : lateness[11:0];
+            due[fill] <= due[fill] + 16'(rate);
+        end
+        if (fetch_fire) due[alloc] <= now + 16'(ahead) + 16'(rate);
+    end
+
     // The latency monitor times the raw query burst. Nothing else is in flight.
     logic timing_first, timing_gap;
     logic [4:0] live_gap;
@@ -621,7 +665,8 @@ module scan_engine (
         .session(session_go), .sig(state == LOOKUP ? lookup_sig : cfg_wdata[11:8]),
         .pages(state == LOOKUP ? table_q[4:0] : direct_plan[4:0]),
         .query_start(start_fire), .abort(session_fire || start_fire),
-        .engine_idle(idle), .learn(learn), .save(we_save), .quiet(quiet),
+        .engine_idle(idle), .background(background),
+        .waiting(we_session || we_start), .learn(learn), .save(we_save), .quiet(quiet),
         .visit(fetch_active && fetch_entry && !fetch_raw && fetch_step),
         .visit_page(fetch_addr[19:4]), .visit_hit(fetch_hit),
         .tmpl_we(we_template), .tmpl_waddr(cfg_addr[10:2]),

@@ -3,6 +3,9 @@
     python3 -m bench.dram test 40               # Random cases, results only.
     python3 -m bench.dram synthetic
     python3 -m bench.dram real WORKLOAD_DIR     # Output of data/longmemeval.py.
+    python3 -m bench.dram lead WORKLOAD_DIR     # Opening sessions before the query.
+    python3 -m bench.dram contract              # Deadlines under a service contract.
+    python3 -m bench.dram bounds                # Fixed-latency bounds against LPDDR5.
 
 Ramulator supplies the timing, so the cycle model in model/engine.py no longer
 applies. Results are still compared with the reference, query by query. Tables and
@@ -24,9 +27,10 @@ from pathlib import Path
 
 from bench.retrieval import percentile, saving
 from bench.simulate import FIXED, TABLE, THRESHOLD, Setup, check, memory_image, simulate, write_inputs
+from model import scan_bounds as B
 from model import scheduler as S
-from model.encoding import GUARD, service_class
-from model.engine import Plan, probe_range
+from model.encoding import GUARD, plan_word, service_class, table_index
+from model.engine import LATE_LIMIT, Plan, probe_range
 from model.retrieval import corpus
 
 ROOT = Path("build/dram")
@@ -67,7 +71,11 @@ def execute(name, collections, workload, setup, image, ratio, seed=1) -> list:
     text = (directory / "dram.yaml").read_text()
     counter = {k: int(re.search(rf"^{k}: (\d+)", text, re.M).group(1))
                for k in ("engine_bytes", "other_bytes")}
-    if counter["engine_bytes"] != 64 * events[-1]["total_beats"]:
+    # A background load may have two pages in flight when the run ends.
+    flying = counter["engine_bytes"] - 64 * events[-1]["total_beats"]
+    # A refused last query may leave a two-beat probe.
+    limit = 2 * 16 * 64 * setup.background + 2 * 64 * (events[-1]["status"] >> 31)
+    if not 0 <= flying <= limit:
         raise ValueError(f"{name}: DRAM served {counter['engine_bytes']} bytes, "
                          f"engine received {events[-1]['total_beats']} beats")
     records, opened, before, seen, chosen = [], None, 0, None, 3
@@ -77,7 +85,8 @@ def execute(name, collections, workload, setup, image, ratio, seed=1) -> list:
         opened, chosen = event["bell"], service_class(seen)
         for i, q in enumerate(s.queries):
             event = next(stream)
-            bell = opened if i == 0 else event["bell"]
+            # The first query arrives `idle` cycles after its session was opened.
+            bell = opened + q.idle if i == 0 else event["bell"]
             seen = event["status"] >> 12 & 255 or None
             records.append({"session": number, "sig": s.sig, "uses": len(s.queries),
                             "load": q.latency, "class": chosen, "first_beat": seen or 0,
@@ -85,7 +94,8 @@ def execute(name, collections, workload, setup, image, ratio, seed=1) -> list:
                             "engine_cycles": event["last"] - event["fire"],
                             "wait": event["fire"] - bell if i == 0 else 0,
                             "beats": event["total_beats"] - before, "status": event["status"],
-                            "bound": event["bound"], "level": event["level"]})
+                            "bound": event["bound"], "level": event["level"],
+                            "late": event["late"]})
             before = event["total_beats"]
     return records
 
@@ -258,6 +268,7 @@ def random_checks(cases: int) -> None:
         # A refused last query leaves its latency probe in flight when the run ends.
         last = workload[-1].queries[-1]
         flying = probe_range(last, collections[last.task])[1] if events[-1]["status"] >> 31 else 0
+        flying += 2 * 16 * setup.background
         extra = served / 64 - events[-1]["total_beats"]     # Half beats may be under way.
         if not 0 <= extra <= flying:
             raise SystemExit(f"FAIL: seed {seed}, DRAM served {extra} unexplained beats")
@@ -307,6 +318,160 @@ def bounds() -> None:
     write_rows(ROOT / "bounds.csv", rows)
 
 
+FACTORS = (1.5, 2, 3, 4, 6)            # Deadlines in multiples of the training mean.
+
+
+def contract(pool) -> None:
+    """Admission by per-class guards against admission by a service contract.
+
+    The contract (lag, rate) is calibrated on training sessions: for every rate the
+    lag is the largest lateness seen, and the pair with the smallest mean bound
+    wins. Deadlines come from measured training times, so neither side sets them.
+    The controller does not promise anything here. The holdout runs count how often
+    the calibrated contract is broken.
+    """
+    collections, base = corpus()
+    train, base = S.sessions(collections, 300, 1, base)
+    holdout, base = S.sessions(collections, 200, 2, base)
+    pages = S.templates(S.visit_counts(collections, train))
+    train, holdout = loaded(train), loaded(holdout)
+    tasks = [q.task for s in train for q in s.queries]
+    cases = [B.worst_cases(c) for c in collections]
+    signatures = range(2 * len(collections))
+    rows, notes = [], {}
+    for clock, ratio in RATIOS.items():
+        tag = f"contract/{clock}"
+        image = image_file(ROOT / tag / "train.hex", collections, train)
+        jobs = {rate: pool.submit(execute, f"{tag}/train/{rate}", collections, train,
+                                  Setup(FIXED, S.DEFAULT, contract=(0, rate)), image, ratio)
+                for rate in range(1, 16)}
+        options = {}
+        for rate, job in jobs.items():
+            records = job.result()
+            lag = max(r["late"] for r in records)
+            if lag < LATE_LIMIT:
+                bound = [B.contract_bound(c, S.DEFAULT, (lag, rate), w)[0]
+                         for c, w in zip(collections, cases)]
+                options[rate] = sum(bound[t] for t in tasks) / len(tasks), lag, bound
+        rate = min(options, key=options.get)
+        _, lag, bound = options[rate]
+        spent = defaultdict(list)
+        for t, r in zip(tasks, jobs[rate].result(), strict=True):
+            spent[t].append(r["engine_cycles"])
+        mean = {t: sum(v) / len(v) for t, v in spent.items()}
+        timed = copy.deepcopy(holdout)
+        for i, q in enumerate(q for s in timed for q in s.queries):
+            q.deadline = min(65535, int(mean[q.task] * FACTORS[i % len(FACTORS)]))
+
+        def table(bounds):
+            """Sessions of eight or more queries load their template."""
+            return {table_index(sig, level, b): plan_word(
+                        S.DEFAULT, S.CAPACITY if b >= 3 else 0, value is not None, value or 0)
+                    for sig in signatures for level in range(4) for b in range(8)
+                    for value in [bounds(sig // S.PROFILES, level)]}
+
+        guarded = {(t, level): B.upper_bound(c, S.DEFAULT, GUARD[level], cases[t])[0]
+                   for t, c in enumerate(collections) for level in range(3)}
+        setups = {
+            "class_guards": Setup(TABLE, templates=pages, background=True,
+                                  table=table(lambda t, level: guarded.get((t, level)))),
+            "contract": Setup(TABLE, templates=pages, background=True, contract=(lag, rate),
+                              table=table(lambda t, level: bound[t])),
+        }
+        image = image_file(ROOT / tag / "holdout.hex", collections, timed)
+        runs = {(name, seed): pool.submit(execute, f"{tag}/holdout/{name}_{seed}", collections,
+                                          timed, setup, image, ratio, seed)
+                for name, setup in setups.items() for seed in SEEDS}
+        queries = [q for s in timed for q in s.queries]
+        for name in setups:
+            for load in (*sorted(set(LOAD.values())), "all"):
+                row = {"clock": clock, "admission": name, "load": load, "queries": 0,
+                       "admitted": 0, "missed": 0, "bound_exceeded": 0, "contract_broken": 0,
+                       "exceeded_in_contract": 0}
+                for seed in SEEDS:
+                    for q, r in zip(queries, runs[name, seed].result(), strict=True):
+                        if load not in ("all", q.latency):
+                            continue
+                        row["queries"] += 1
+                        if r["status"] >> 31:
+                            continue
+                        over = r["engine_cycles"] > r["bound"]
+                        broken = name == "contract" and r["late"] > lag
+                        row["admitted"] += 1
+                        row["missed"] += r["engine_cycles"] > q.deadline
+                        row["bound_exceeded"] += over
+                        row["contract_broken"] += broken
+                        row["exceeded_in_contract"] += name == "contract" and over and not broken
+                rows.append(row)
+                print(row, flush=True)
+                if row["exceeded_in_contract"]:
+                    raise ValueError("A query broke its bound although the contract held")
+        notes[clock] = {"rate": rate, "lag": lag, "bounds": bound, "training_mean": mean,
+                        "guard_bounds": [[guarded[t, level] for level in range(3)]
+                                         for t in range(len(collections))],
+                        "options": {r: {"mean_bound": round(o[0]), "lag": o[1]}
+                                    for r, o in options.items()}}
+        print(json.dumps(notes[clock]), flush=True)
+    write_rows(ROOT / "contract.csv", rows)
+    (ROOT / "contract.json").write_text(json.dumps(notes, indent=1) + "\n")
+
+
+LEADS = (0, 100, 300, 1000, 3000)      # Cycles between opening a session and its query.
+
+
+def lead(pool, source: Path) -> None:
+    """Hide page loading behind the gap before the first query.
+
+    Thresholds come from real.json, so nothing is fitted here.
+    """
+    known = json.loads((ROOT / "real.json").read_text())
+    rows = []
+    for group, names in (("personal", [f"personal{i}" for i in range(10)]), ("shared8", ["shared8"])):
+        for clock, ratio in RATIOS.items():
+            merged = defaultdict(list)
+            for name, threshold in zip(names, known[f"{group}/{clock}"]["thresholds"], strict=True):
+                with (source / f"{name}.pickle").open("rb") as f:
+                    data = pickle.load(f)
+                collections = data["collections"]
+                pages = S.templates(S.visit_counts(collections, data["train"]))
+                image = image_file(ROOT / name / clock / "lead.hex", collections, data["holdout"])
+                setups = {"deep_prefetch": Setup(FIXED, S.DEFAULT)}
+                for mode in (False, True):
+                    setups["threshold" + "_background" * mode] = Setup(
+                        THRESHOLD, S.DEFAULT, 28, threshold, templates=pages, background=mode)
+                    setups["always_load" + "_background" * mode] = Setup(
+                        FIXED, S.DEFAULT, 28, templates=pages, background=mode)
+                jobs = {}
+                for gap in LEADS:
+                    workload = copy.deepcopy(data["holdout"])
+                    for s in workload:
+                        s.queries[0].idle = gap
+                    for strategy, setup in setups.items():
+                        for seed in SEEDS:
+                            jobs[gap, strategy, seed] = pool.submit(
+                                execute, f"{name}/{clock}/lead/{strategy}_{gap}_{seed}",
+                                collections, workload, setup, image, ratio, seed)
+                for key, job in jobs.items():
+                    merged[key] += job.result()
+            for gap in LEADS:
+                base = sum(r["cycles"] for x in SEEDS for r in merged[gap, "deep_prefetch", x])
+                for strategy in setups:
+                    records = [r for x in SEEDS for r in merged[gap, strategy, x]]
+                    first = [r["cycles"] for i, r in enumerate(records)
+                             if i == 0 or records[i - 1]["session"] != r["session"]]
+                    out = summarise(records)
+                    row = {"workload": group, "clock": clock, "lead": gap, "strategy": strategy,
+                           "queries": out["queries"] // len(SEEDS),
+                           "change_percent": round(100 * (out["total"] / base - 1), 2),
+                           **{k: out[k] for k in ("mean", "p50", "p95", "p99", "max")},
+                           "first_mean": round(sum(first) / len(first), 1),
+                           "first_p99": percentile(first, 0.99),
+                           "beats": out["beats"] // len(SEEDS)}
+                    rows.append(row)
+                    print(row, flush=True)
+    write_rows(ROOT / "lead.csv", rows)
+
+
 def real(pool, source: Path) -> None:
     rows, notes = [], {}
     names = sorted(p.stem for p in source.glob("*.pickle"))
@@ -345,6 +510,10 @@ if __name__ == "__main__":
     with ThreadPoolExecutor(WORKERS) as executor:
         if sys.argv[1] == "synthetic":
             synthetic(executor)
+        elif sys.argv[1] == "contract":
+            contract(executor)
+        elif sys.argv[1] == "lead":
+            lead(executor, Path(sys.argv[2]))
         else:
             real(executor, Path(sys.argv[2]))
     print(f"Finished in {time.time() - started:.0f} s")

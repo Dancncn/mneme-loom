@@ -54,10 +54,14 @@ def random_case(seed: int):
     signatures = 2 * len(collections)
     templates = {sig: rng.sample(sorted(set(pages)), min(len(set(pages)), rng.randint(1, 28)))
                  for sig in range(signatures) if rng.random() < 0.7}
+    extra = random.Random(f"extra/{seed}")          # Leaves older cases unchanged.
     setup = Setup(rng.choice((FIXED, THRESHOLD, TABLE)), rng.choice(PLANS), rng.randint(0, 28),
                   rng.randint(0, 40), rng.random() < 0.7,
                   {i: word() for i in range(signatures * 32)}, templates,
-                  tuple((rng.choice((60, 112)), rng.randint(1, 5)) for _ in range(4)))
+                  tuple((rng.choice((60, 112)), rng.randint(1, 5)) for _ in range(4)),
+                  background=extra.random() < 0.5,
+                  contract=(extra.choice((0, 30, 60, 120, 400)), extra.randint(1, 6))
+                  if extra.random() < 0.5 else None)
     return collections, sessions, setup, rng.randint(0, 4)
 
 
@@ -120,7 +124,7 @@ def check_guard():
 
 def main(cases: int) -> None:
     check_guard()
-    queries = fills = rejected = stalls = 0
+    queries = fills = rejected = stalls = background = 0
     for seed in range(cases):
         collections, sessions, setup, gap = random_case(seed)
         directory = ROOT / "fuzz"
@@ -139,9 +143,11 @@ def main(cases: int) -> None:
             raise SystemExit(f"FAIL: seed {seed}, {setup.policy=} {setup.learn=} {gap=} "
                              f"{setup.plan}: {error}")
         queries += sum(e["kind"] == "q" for e in events)
+        background += setup.background
         rejected += sum(e["status"] >> 31 for e in events)
     print(f"PASS: {cases} random cases, {queries} queries, {rejected} rejected, "
-          f"{fills} learned pages, {stalls} cases under random stalls")
+          f"{fills} learned pages, {background} cases with background loading, "
+          f"{stalls} cases under random stalls")
 
 
 def crosscheck(cases: int, simulators: list) -> None:

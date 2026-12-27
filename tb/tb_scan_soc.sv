@@ -151,7 +151,7 @@ module tb_scan_soc #(parameter int MEMORY_BEATS = 131072);
         events  = $fopen({dir, "/events.csv"}, "w");
         results = $fopen({dir, "/results.csv"}, "w");
         if (script == 0 || events == 0 || results == 0) $fatal(1, "Missing files in %s", dir);
-        $fdisplay(events, "kind,bell,pop,fire,last,done,status,beats,bursts,level,bound,total_beats");
+        $fdisplay(events, "kind,bell,pop,fire,last,done,status,beats,bursts,level,bound,total_beats,late");
         if ($test$plusargs("dump")) begin
             $dumpfile({dir, "/engine.vcd"});
             $dumpvars(0, dut.engine);
@@ -183,14 +183,15 @@ module tb_scan_soc #(parameter int MEMORY_BEATS = 131072);
             if (word[30]) begin
                 while (!s_session) @(posedge clk);
                 @(posedge clk);
-                $fdisplay(events, "s,%0d,%0d,%0d,0,0,0,0,0,0,0,%0d", bell, first_pop, fire_cycle, s_beats);
+                $fdisplay(events, "s,%0d,%0d,%0d,0,0,0,0,0,0,0,%0d,0", bell, first_pop, fire_cycle, s_beats);
             end else begin
                 while (!s_done) @(posedge clk);
                 if (s_status[31]) last_cycle = fire_cycle;
-                $fdisplay(events, "q,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d",
+                $fdisplay(events, "q,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d",
                           bell, first_pop, fire_cycle, last_cycle, s_cycle, s_status,
                           s_beats - base_beats, s_bursts - base_bursts,
-                          dut.engine.plan_class, dut.engine.plan[31:16], s_beats);
+                          dut.engine.plan_class, dut.engine.plan[31:16], s_beats,
+                          dut.engine.max_late);
             end
             entry = entry + 1;
             next_command();

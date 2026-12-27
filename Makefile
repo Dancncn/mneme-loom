@@ -135,7 +135,7 @@ BASELINE_SIM ?= build/scan/Vtb_scan_baseline
 SCAN_CASES ?= 200
 VERILATE = verilator --binary --timing -O3 -Wno-fatal -Wno-lint -Wno-style --x-assign 0
 
-.PHONY: scan-dram dram dram-test dram-real scan-firmware scan-icarus scan-verilator scan-lint scan-test scan-crosscheck retrieval activity scan-asic
+.PHONY: scan-dram dram dram-test dram-real dram-contract dram-lead scan-firmware scan-icarus scan-verilator scan-lint scan-test scan-crosscheck retrieval activity scan-asic
 
 scan-firmware:
 	mkdir -p build/scan
@@ -176,6 +176,12 @@ dram-test: scan-dram
 
 dram: scan-dram
 	$(PYTHON) -m bench.dram synthetic
+
+dram-contract: scan-dram
+	$(PYTHON) -m bench.dram contract
+
+dram-lead: scan-dram
+	$(PYTHON) -m bench.dram lead "$(WORKLOADS)"
 
 dram-real: scan-dram
 	$(PYTHON) -m bench.dram real "$(WORKLOADS)"

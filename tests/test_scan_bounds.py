@@ -28,6 +28,39 @@ def exhaustive(c, plan, guard):
                for addr in range(PAGE))
 
 
+class ContractBounds(unittest.TestCase):
+    def test_any_service_within_the_contract_stays_below_the_bound(self):
+        """Random jitter, gaps, plans and resident pages, judged by its own lateness."""
+        rng = random.Random(5)
+        tight = 0
+        for _ in range(3000):
+            c = collection([rng.randint(0, 60) for _ in range(5)], rng.randint(1, 3), 10,
+                           rng.choice((16, 64, 256)), rng.randrange(32))
+            plan = rng.choice(bounds.PLAN_SPACE)
+            order = rng.sample([(base, n) for base, n, _ in c.lists], c.shape.nprobe)
+            pages = {base // PAGE for base, _ in order if rng.random() < 0.3}
+            rate = rng.randint(1, 5)
+            interval = rng.randint(1, rate)
+            draws = [rng.randint(1, rng.choice((20, 200))) for _ in range(2000)]
+            address = rng.randrange(PAGE)
+            args = c.shape, address, c.centroid_base, order, plan
+            cost = run(*args, pages, 0, interval, rng.randint(0, 6), draws, rate)
+            worst = run(*args, (), cost.late + rate, rate, 0)
+            self.assertLessEqual(cost.cycles, worst.cycles)
+            full, _ = bounds.contract_bound(c, plan, (cost.late, rate), bounds.worst_cases(c))
+            self.assertLessEqual(worst.cycles, full)
+            tight += cost.cycles > 0.8 * worst.cycles
+        self.assertGreater(tight, 100)
+
+    def test_the_reference_memory_is_exactly_as_late_as_promised(self):
+        c = collection((40, 30, 20, 50), 2, 10, 64)
+        lists = [(base, n) for base, n, _ in c.lists[:2]]
+        for lag, rate in ((0, 1), (37, 2), (300, 6)):
+            cost = run(c.shape, 3, c.centroid_base, lists, Plan(4, 16), (), lag + rate, rate, 0,
+                       rate=rate)
+            self.assertEqual(cost.late, lag)
+
+
 class ProbeBounds(unittest.TestCase):
     def test_equal_beat_counts_can_produce_different_numbers_of_results(self):
         c = collection((1, 1, 4, 4), 2, 10)
