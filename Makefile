@@ -8,7 +8,7 @@ SOC_RTL = $(SELECT_RTL) rtl/loom_mmio.sv rtl/loom_soc.sv rtl/read_latency.sv ven
 
 .PHONY: test model-test sim vectors measure bench plans policy holdout select firmware soc-build system crosscheck dynamic monitor area area-soc
 
-test: model-test sim bench policy verify select system dynamic
+test: model-test scan-rtl-test sim bench policy verify select system dynamic
 
 model-test:
 	$(PYTHON) -m unittest discover -s tests -v
@@ -135,17 +135,21 @@ BASELINE_SIM ?= build/scan/Vtb_scan_baseline
 SCAN_CASES ?= 200
 VERILATE = verilator --binary --timing -O3 -Wno-fatal -Wno-lint -Wno-style --x-assign 0
 
-.PHONY: scan-dram dram dram-test dram-real dram-contract dram-lead scan-firmware scan-icarus scan-verilator scan-lint scan-test scan-crosscheck retrieval activity scan-asic scan-rtl-test scan-safety
+.PHONY: scan-dram dram dram-test dram-real dram-contract dram-lead scan-firmware scan-icarus scan-verilator scan-lint scan-test scan-crosscheck retrieval activity scan-asic scan-rtl-test scan-safety scan-variants
 
-# Direct scan_engine safety regression. Needs only Icarus Verilog (no RISC-V
-# assembler, Verilator or firmware hex build).
-scan-rtl-test: scan-safety
+# Direct scan_engine safety and EXEC_ONLY/EXEC_PROF equivalence tests. These need
+# only Icarus Verilog (no RISC-V assembler, Verilator or firmware hex build).
+scan-rtl-test: scan-safety scan-variants
 
 scan-safety:
 	mkdir -p build/scan_rtl
 	iverilog -g2012 -Wall -s tb_scan_safety -o build/scan_rtl/safety.vvp $(SCAN_RTL) tb/tb_scan_safety.sv
 	vvp build/scan_rtl/safety.vvp
 
+scan-variants:
+	mkdir -p build/scan_rtl
+	iverilog -g2012 -Wall -s tb_scan_variants -o build/scan_rtl/variants.vvp $(SCAN_RTL) rtl/scan_probe_wrap.sv tb/tb_scan_variants.sv
+	vvp build/scan_rtl/variants.vvp
 
 scan-firmware:
 	mkdir -p build/scan
