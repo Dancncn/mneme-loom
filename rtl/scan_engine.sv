@@ -56,7 +56,7 @@ module scan_engine (
     //             1'b0, depth[1:0], pages[4:0]}. The certified bound is the only
     // field a deadline is ever compared with.
     localparam logic [31:0] BASELINE = 32'h0000_0340; // Four 16-beat bursts, no pages.
-    logic [1:0] policy;                      // 0 fixed, 1 threshold, 2 table.
+    logic [1:0] policy;                      // 0 fixed, 1 threshold (default), 2 table.
     logic learn, background;
     logic [7:0] threshold;
     logic [3:0][11:0] guard;                 // {beat spacing, latency} limit per class.
@@ -72,7 +72,7 @@ module scan_engine (
     logic [8:0] scale;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            policy <= '0; learn <= 1'b0; background <= 1'b0; threshold <= '0;
+            policy <= 2'd1; learn <= 1'b0; background <= 1'b0; threshold <= '0;
             fixed_plan <= BASELINE;
             deadline <= '0; scale <= 9'd128;
             guard <= '0;

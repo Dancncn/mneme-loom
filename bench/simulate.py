@@ -46,7 +46,7 @@ def memory_image(collections, queries) -> list:
 
 @dataclass
 class Setup:
-    policy: int = FIXED
+    policy: int = THRESHOLD
     plan: Plan = Plan(4, 16)
     pages: int = 0
     threshold: int = 0
