@@ -3,7 +3,17 @@
 // Drives scan_soc with a script and logs raw timestamps and results. All
 // checking against the Python reference happens in bench/retrieval.py.
 // Script line: word latency interval idle has_deadline deadline
-module tb_scan_soc;
+// With DRAM_MODEL, Ramulator replaces the fixed-latency memory and the latency
+// column holds the load of other masters in percent of peak bandwidth.
+`ifdef DRAM_MODEL
+import "DPI-C" function void dram_open(input string path, input int clock_ratio, input int seed);
+import "DPI-C" function void dram_load(input int percent);
+import "DPI-C" function void dram_request(input int address, input int length);
+import "DPI-C" function int dram_tick();
+import "DPI-C" function void dram_close(input string path);
+`endif
+
+module tb_scan_soc #(parameter int MEMORY_BEATS = 131072);
     logic clk = 1'b0, rst_n = 1'b0;
     always #5 clk = !clk;
 
@@ -19,7 +29,7 @@ module tb_scan_soc;
     logic done, session_fire, start_fire, engine_idle, trap, fault;
     scan_soc dut (.*);
 
-    logic [511:0] memory [0:131071];
+    logic [511:0] memory [0:MEMORY_BEATS-1];
     logic [31:0] boot [0:4095];
     integer cycle = 0, gap = 2;
     string dir;
@@ -51,12 +61,25 @@ module tb_scan_soc;
                 $fatal(1, "Bad request at cycle %0d", cycle);
         end
         mem_rsp_valid <= 1'b0;
+`ifdef DRAM_MODEL
+        // The bridge keeps request order, so the queue above only checks limits.
+        if (mem_req_valid && mem_req_ready) begin
+            dram_request(int'(mem_req_addr), int'(mem_req_len));
+            q_rd = q_wr;
+        end
+        arrival = dram_tick();
+        if (arrival >= 0) begin
+            mem_rsp_valid <= 1'b1;
+            mem_rsp_data <= memory[arrival];
+            beats = beats + 1;
+        end
+`else
         if (q_rd != q_wr) begin
             if (sent == 0)
                 due = q_first[q_rd % 64] > bus_free + gap ? q_first[q_rd % 64] : bus_free + gap;
             if (cycle + 1 >= due) begin
                 mem_rsp_valid <= 1'b1;
-                mem_rsp_data <= memory[17'(q_addr[q_rd % 64]) + 17'(sent)];
+                mem_rsp_data <= memory[int'(q_addr[q_rd % 64]) + sent];
                 beats = beats + 1;
                 sent = sent + 1;
                 due = cycle + 1 + q_interval[q_rd % 64];
@@ -67,7 +90,18 @@ module tb_scan_soc;
                 end
             end
         end
+`endif
     end
+`ifdef DRAM_MODEL
+    integer arrival, ratio = 2, seed = 1;
+    string dram;
+    initial begin
+        if (!$value$plusargs("dram=%s", dram)) $fatal(1, "Missing +dram=CONFIG");
+        void'($value$plusargs("ratio=%d", ratio));
+        void'($value$plusargs("seed=%d", seed));
+        dram_open(dram, ratio, seed);
+    end
+`endif
 
     // The driver below wakes on clock edges, where simulators may order it before
     // or after combinational updates. It therefore only reads midcycle samples.
@@ -135,6 +169,9 @@ module tb_scan_soc;
         while (scanned == 6) begin
             repeat (idle) @(posedge clk);
             #1;
+`ifdef DRAM_MODEL
+            dram_load(next_latency);
+`endif
             latency = next_latency;
             interval = next_interval;
             base_beats = s_beats;
@@ -160,6 +197,9 @@ module tb_scan_soc;
         end
         $fclose(events);
         $fclose(results);
+`ifdef DRAM_MODEL
+        dram_close({dir, "/dram.yaml"});
+`endif
         $display("DONE: %0d commands in %0d cycles", entry, cycle);
         $finish;
     end

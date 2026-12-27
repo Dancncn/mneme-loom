@@ -6,7 +6,7 @@ Mneme Loom 研究如何让硬件复用重复任务的执行经验，在有限的
 
 PicoRV32 主控驱动 64 路 INT8 检索引擎，依次完成查询编码、倒排列表选择、相似度扫描和 Top-K。调度器在离线阶段比较预取、驻留和扫描方案，运行时由硬件选路。首版点积引擎提供可逐拍复核的验证基线。检索引擎在独立实验中检验截止期准入和在线更新。
 
-[设计目标](docs/intent.md) · [检索架构与实测](docs/retrieval.md) · [策略与成本](docs/alignment.md) · [判决规格](docs/verifier-spec.md) · [验证记录](docs/verifier.md) · [运行仿真](#运行仿真) · [首版点积原型](#首版点积原型)
+[设计目标](docs/intent.md) · [检索架构与实测](docs/retrieval.md) · [公开数据与 LPDDR5 实验](docs/dram.md) · [策略与成本](docs/alignment.md) · [判决规格](docs/verifier-spec.md) · [验证记录](docs/verifier.md) · [运行仿真](#运行仿真) · [首版点积原型](#首版点积原型)
 
 ## 检索引擎
 
@@ -24,7 +24,7 @@ flowchart LR
     TOP --> OUT["结果"]
 ```
 
-以下结果来自 RTL 仿真。5,337 条独立测试查询的结果与 Python 参考逐项一致，每条命令的时刻与周期模型逐拍一致。
+以下结果来自固定延迟外存上的 RTL 仿真。5,337 条独立测试查询的结果与 Python 参考逐项一致，每条命令的时刻与周期模型逐拍一致。
 
 | 问题 | 实测 |
 | --- | --- |
@@ -39,9 +39,25 @@ flowchart LR
 
 语料为 15,872 条合成向量，外存为参数化模型。抽查 534 条查询，相对全量扫描的 recall@10 为 0.993。截止期从引擎接受启动命令起算，依赖外存守卫成立。Top-K 超出[首版验证器白名单](docs/verifier-spec.md)，其验证数据采用独立格式。引擎尚未布局布线，也没有与 GPU 或现成向量库比较。测试条件和完整数据见[检索引擎的架构与实测](docs/retrieval.md)。
 
+### 公开数据与 LPDDR5 时序
+
+我们用 [LongMemEval](https://github.com/xiaowu0162/LongMemEval) 的公开聊天历史和 [Ramulator 2.1](https://github.com/CMU-SAFARI/ramulator2) 的 LPDDR5-6400 模型重新检验了上述结论。引擎 RTL 不变，下表按 100 MHz 引擎时钟统计。
+
+| 记忆库 | 简单阈值相对深预取 | 计划表相对深预取 | 简单阈值的平均耗时 |
+| --- | ---: | ---: | ---: |
+| 个人记忆，每人约 290 条 | −11.0% | −9.4% | 10.6 µs |
+| 8 人共享库，2,269 条 | −4.1% | −5.3% | 30.9 µs |
+| 500 人共享库，123,158 条 | −0.4% | −0.7% | 507 µs |
+
+**驻留适合小型记忆库。** 28 KiB 驻留空间相对 31 MB 的大型共享库几乎不起作用。计划表没有稳定胜过简单阈值。
+
+**现有截止期上界只对固定延迟外存有效。** 在 400 MHz 引擎时钟和高带宽干扰下，多数查询超过了原有上界。硬件守卫识别出了全部超界情况，同时也会拒绝大量正常查询。
+
+向量压缩到 INT8 后，证据召回率没有下降。实验条件、局限和完整数据见[公开数据与 LPDDR5 实验](docs/dram.md)。
+
 ## 运行仿真
 
-在 Ubuntu 或 WSL 的仓库根目录执行。建议使用 Python 3.10 或更高版本，Python 代码仅使用标准库。[PicoRV32 源码与许可](vendor/picorv32/) 已随仓库提供。
+在 Ubuntu 或 WSL 的仓库根目录执行。建议使用 Python 3.10 或更高版本，除 `data/` 中的数据准备脚本外，Python 代码仅使用标准库。[PicoRV32 源码与许可](vendor/picorv32/) 已随仓库提供。
 
 ```sh
 sudo apt update
@@ -63,6 +79,8 @@ make retrieval
 | `make retrieval` | 检索引擎的完整实验 | `build/scan/summary.csv`、`report.json`、`certificates.json` |
 | `make scan-test` | 随机集合与计划，逐条核对结果和时刻 | 测试日志 |
 | `make scan-crosscheck` | 比较两种仿真器的检索引擎输出 | 测试日志 |
+| `make dram-test` | 在 LPDDR5 模型上核对随机用例，需先构建 Ramulator | 测试日志 |
+| `make dram`、`make dram-real` | 在 LPDDR5 模型上比较策略，分别使用合成语料和公开数据 | `build/dram/` |
 | `make activity` | 统计检索引擎的翻转活动 | `build/scan/activity.json` |
 | `make scan-asic` | 检索引擎的标准单元映射与时序 | `build/asic/scan_timing.csv` |
 | `make test` | 运行 Python 单元测试和首版原型的 RTL 回归 | 测试日志及下列文件 |

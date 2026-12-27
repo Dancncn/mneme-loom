@@ -135,7 +135,7 @@ BASELINE_SIM ?= build/scan/Vtb_scan_baseline
 SCAN_CASES ?= 200
 VERILATE = verilator --binary --timing -O3 -Wno-fatal -Wno-lint -Wno-style --x-assign 0
 
-.PHONY: scan-firmware scan-icarus scan-verilator scan-lint scan-test scan-crosscheck retrieval activity scan-asic
+.PHONY: scan-dram dram dram-test dram-real scan-firmware scan-icarus scan-verilator scan-lint scan-test scan-crosscheck retrieval activity scan-asic
 
 scan-firmware:
 	mkdir -p build/scan
@@ -154,6 +154,31 @@ scan-verilator: scan-firmware
 		$(VERILATE) --top-module tb_scan_soc --Mdir "$$obj/soc" $(SCAN_SOC) tb/tb_scan_soc.sv; \
 		$(VERILATE) --top-module tb_scan_baseline --Mdir "$$obj/base" vendor/picorv32/picorv32.v tb/tb_scan_baseline.sv; \
 		cp "$$obj/soc/Vtb_scan_soc" "$$obj/base/Vtb_scan_baseline" build/scan/
+
+# Same testbench with Ramulator 2.1 as external memory. RAMULATOR points to a
+# directory prepared by tb/build_ramulator.sh.
+RAMULATOR ?= $(HOME)/.cache/mneme-loom-ramulator
+DRAM_SIM ?= build/scan/Vtb_scan_dram
+scan-dram: scan-firmware
+	PYTHONPATH="$(RAMULATOR)/source/python" $(PYTHON) -m ramulator export tb/dram_lpddr5.py -o build/scan/lpddr5.yaml
+	set -e; obj=$$(mktemp -d /tmp/mneme-dram.XXXXXXXX); trap 'rm -rf -- "$$obj"' EXIT; \
+		cp tb/dram_bridge.cpp "$$obj/"; \
+		$(VERILATE) -DDRAM_MODEL -GMEMORY_BEATS=1048576 --top-module tb_scan_soc --Mdir "$$obj/soc" -o Vtb_scan_dram \
+		-CFLAGS "-std=c++20 -O2 -I$(RAMULATOR)/source/src -I$(RAMULATOR)/yaml-cpp/include -I$(RAMULATOR)/fmt/include" \
+		-LDFLAGS "$(RAMULATOR)/libramulator.so -Wl,-rpath,$(RAMULATOR)" \
+		$(SCAN_SOC) tb/tb_scan_soc.sv "$$obj/dram_bridge.cpp"; \
+		cp "$$obj/soc/Vtb_scan_dram" build/scan/
+
+# WORKLOADS is written by data/longmemeval.py.
+WORKLOADS ?= $(HOME)/.cache/mneme-loom/workloads
+dram-test: scan-dram
+	$(PYTHON) -m bench.dram test 40
+
+dram: scan-dram
+	$(PYTHON) -m bench.dram synthetic
+
+dram-real: scan-dram
+	$(PYTHON) -m bench.dram real "$(WORKLOADS)"
 
 scan-lint:
 	verilator --lint-only -Wall --timing -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL --top-module scan_engine $(SCAN_RTL)
