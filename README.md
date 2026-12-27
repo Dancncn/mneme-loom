@@ -2,13 +2,87 @@
 
 **面向重复、时延敏感任务的 RISC-V 加速器研究原型**
 
-Mneme Loom 研究一个问题：当同类任务反复出现时，硬件能否复用离线测得的执行经验，减少数据搬运和等待时间？项目把执行计划的评估放在离线阶段，运行时由硬件根据任务特征和时延目标选择计划。评价标准是软件看到的首个结果和整批完成时间，包含做出选择本身的成本。
+Mneme Loom 研究如何让硬件复用重复任务的执行经验，在有限的片上存储和变化的外存带宽下减少数据搬运与尾延迟。首个应用是 Agent 记忆检索，输入一条查询向量，返回候选历史片段中最相近的若干条。
 
-首个候选应用是 Agent 记忆检索。原型从向量相似度计算中的点积入手，用一条查询向量 A 依次与 N 条候选向量做点积。每条向量包含 64 个有符号 INT8 元素，结果为 INT32。当前实验覆盖点积和访存调度，尚未实现完整的检索索引或 Top-K 排序。
+PicoRV32 主控驱动 64 路 INT8 检索引擎，依次完成查询编码、倒排列表选择、相似度扫描和 Top-K。调度器在离线阶段比较预取、驻留和扫描方案，运行时由硬件选路。首版点积引擎提供可逐拍复核的验证基线。检索引擎在独立实验中检验截止期准入和在线更新。
 
-[运行仿真](#运行仿真) · [端到端结果](#端到端结果) · [设计预期与目标架构](docs/intent.md) · [设计架构与资源占用](docs/architecture.md) · [硬件资源](#硬件资源) · [系统接口与测量方法](docs/system.md) · [加速器设计与独立测试](docs/accelerator.md) · [方向对齐与计划形式边界](docs/alignment.md)
+[设计目标](docs/intent.md) · [检索架构与实测](docs/retrieval.md) · [策略与成本](docs/alignment.md) · [判决规格](docs/verifier-spec.md) · [验证记录](docs/verifier.md) · [运行仿真](#运行仿真) · [首版点积原型](#首版点积原型)
 
-## 系统架构
+## 检索引擎
+
+```mermaid
+flowchart LR
+    CPU["PicoRV32 固件"] --> CTRL["时序控制与计划表"]
+    CERT["离线调度与验证"] --> CTRL
+    CTRL --> MEM["外存 · 每拍 64 字节"]
+    MEM --> SRAM["32 KiB SRAM · 突发缓冲与驻留页"]
+    SRAM --> ENC["查询编码"]
+    ENC --> MAC["64 路 INT8 乘加"]
+    SRAM --> MAC
+    MAC --> TOP["Top-K"]
+    TOP -->|"选中的簇"| CTRL
+    TOP --> OUT["结果"]
+```
+
+以下结果来自 RTL 仿真。5,337 条独立测试查询的结果与 Python 参考逐项一致，每条命令的时刻与周期模型逐拍一致。
+
+| 问题 | 实测 |
+| --- | --- |
+| 64 路乘加是否必要 | 外存满速时，32 路多用 57% 的时间。带宽减半后 32 路已经足够 |
+| 跨查询驻留有多大作用 | 简单阈值相比深预取少用 17.6% 的查询周期，外存读取减少 35.4% |
+| 计划表是否胜过简单阈值 | 计入首次配置和查表后，完整写表净省 0.056%，只写非默认行净省 0.190%。p99 从 3,391 拍变为 3,392 拍 |
+| 哪些信息值得用于选择预装页数 | 单独屏蔽会话长度会多用 48,872 拍，屏蔽历史访存档位反而少用 5,300 拍 |
+| 主题变化后能否自行适应 | 在线学习比旧模板少用 5.9% 的周期。主题不变时多用 1.5% |
+| 截止期准入有何代价 | 按历史档位准入 2,516 条，错过 3 条。统一用最慢档上界准入 778 条，实测零逾期 |
+| 相对软件有多快 | 在 1,068 条子样本中，p99 周期为 PicoRV32 标量软件的 1/540，为简化向量模型的 1/3.4 |
+| 芯片代价 | SKY130 引擎逻辑面积 0.844 mm²，另需 353,280 位 SRAM。布局前估算典型工况 103 MHz，慢工况 24 MHz |
+
+语料为 15,872 条合成向量，外存为参数化模型。抽查 534 条查询，相对全量扫描的 recall@10 为 0.993。截止期从引擎接受启动命令起算，依赖外存守卫成立。Top-K 超出[首版验证器白名单](docs/verifier-spec.md)，其验证数据采用独立格式。引擎尚未布局布线，也没有与 GPU 或现成向量库比较。测试条件和完整数据见[检索引擎的架构与实测](docs/retrieval.md)。
+
+## 运行仿真
+
+在 Ubuntu 或 WSL 的仓库根目录执行。建议使用 Python 3.10 或更高版本，Python 代码仅使用标准库。[PicoRV32 源码与许可](vendor/picorv32/) 已随仓库提供。
+
+```sh
+sudo apt update
+sudo apt install make g++ python3 iverilog verilator binutils-riscv64-unknown-elf
+make verify verify-check
+make policy
+make retrieval
+```
+
+检索实验使用 Verilator 5.032 测试。运行 `make retrieval` 会完成训练、重放、上界检查和策略对比，在本次 24 线程环境中约需 2 分钟。
+
+`make system` 运行首版点积原型，依次完成访存采样、计划生成、固件汇编与链接、系统仿真和结果校验。预期输出包含 `1200 measured jobs, 10080 results read and published`。Windows 用户安装好 WSL 依赖后可在 PowerShell 中运行 `wsl.exe -d Ubuntu -- make system`。
+
+| 命令 | 用途 | 主要输出 |
+| --- | --- | --- |
+| `make verify` | 首版 C2 实测、反例搜索、签发和回读 108 份证书 | `build/verifier/certificates.json`、`report.json` |
+| `make verify-check` | 重放并核对现有证书，检测 RTL 漂移 | 检查日志 |
+| `make policy` | 比较固定、阈值、实际 ROM 和拐点规则，分列选择成本 | `build/policy.json` |
+| `make retrieval` | 检索引擎的完整实验 | `build/scan/summary.csv`、`report.json`、`certificates.json` |
+| `make scan-test` | 随机集合与计划，逐条核对结果和时刻 | 测试日志 |
+| `make scan-crosscheck` | 比较两种仿真器的检索引擎输出 | 测试日志 |
+| `make activity` | 统计检索引擎的翻转活动 | `build/scan/activity.json` |
+| `make scan-asic` | 检索引擎的标准单元映射与时序 | `build/asic/scan_timing.csv` |
+| `make test` | 运行 Python 单元测试和首版原型的 RTL 回归 | 测试日志及下列文件 |
+| `make system` | 运行处理器与加速器联合仿真 | `build/system.csv` |
+| `make dynamic` | 在三种动态访存环境中重放任务，并记录一笔点积的逐拍状态 | `build/dynamic.csv`、`build/trace.csv` |
+| `make select` | 独立测量选择器，不含处理器 | `build/selection.csv` |
+| `make bench` | 测量两条访存路径的交叉点 | `build/measurements.csv` |
+| `make sim` | 对照 Python 验证串行点积 | `build/vectors.txt` |
+| `make synth` | 用 Yosys 综合并统计资源 | `build/synth/resources.csv` |
+| `make synth-test` | 综合、验证监测器等价性并仿真两种网表 | `build/synth/*.trace`、`build/synth/equiv.log` |
+| `make physical` | 整机放置、时钟树、布线、寄生提取与验证 | `build/physical/loom_soc.gds`、`build/physical/timing.csv` |
+| `make physical-drc` | 在最终 GDSII 上独立检查后端几何和网格 | `build/physical/layout.lyrdb` |
+| `make asic` | 映射 SKY130 HD 标准单元并在三种工况下分析时序 | `build/asic/timing.csv` |
+| `make asic-test` | 重跑 ASIC 分析，检查时序报告与标准单元网表功能 | `build/asic/mapped.trace`、各设计的 `*.rpt` |
+
+## 首版点积原型
+
+首版原型每拍完成一次乘加，用来确定一笔点积从外存到发布的逐拍行为，并比较两条访存路径。108 个冷启动批次均达到各自路径的周期下界，其中 56 个点在两条路径中最快或并列最快。结构与决策空间的分析见[首版架构](docs/architecture.md)，接口见[系统接口](docs/system.md)和[加速器独立测试](docs/accelerator.md)。
+
+### 结构
 
 ```mermaid
 flowchart LR
@@ -28,35 +102,6 @@ flowchart LR
 - **数据复用**　分块路径按需读入两条向量，驻留路径在批首将 A 预装到 64 字节同步 SRAM。两条路径共用外存端口和乘加单元，差别来自数据搬运与计算的重叠方式。
 - **计划选择**　[离线生成器](model/plans.py) 根据实测周期生成全局阈值和按延迟分档的计划表。[硬件选择器](rtl/dot64_select.sv) 每批决策一次。外存延迟提示缺失时回退到简单阈值。
 - **软硬件协同**　[RV32I 固件](firmware/main.S) 写入任务配置后读取向量基址。在此期间，控制器可以提前查表，使基址就绪时即可下发命令。固件逐项读回、发布结果，最后写入完成标志。
-
-## 运行仿真
-
-在 Ubuntu 或 WSL 的仓库根目录执行。需要 Python 3.9+，Python 代码仅使用标准库。[PicoRV32 源码与许可](vendor/picorv32/) 已随仓库提供。
-
-```sh
-sudo apt update
-sudo apt install make python3 iverilog binutils-riscv64-unknown-elf
-make system
-```
-
-`make system` 依次完成访存采样、计划生成、固件汇编与链接、系统仿真和结果校验。预期输出包含 `1200 measured jobs, 10080 results read and published`。Windows 用户安装好 WSL 依赖后可在 PowerShell 中运行 `wsl.exe -d Ubuntu -- make system`。
-
-| 命令 | 用途 | 主要输出 |
-| --- | --- | --- |
-| `make test` | 运行 Python 单元测试和全部 RTL 回归 | 测试日志及下列文件 |
-| `make system` | 运行处理器与加速器联合仿真 | `build/system.csv` |
-| `make dynamic` | 在三种动态访存环境中重放任务，并记录一笔点积的逐拍状态 | `build/dynamic.csv`、`build/trace.csv` |
-| `make select` | 独立测量选择器，不含处理器 | `build/selection.csv` |
-| `make bench` | 测量两条访存路径的交叉点 | `build/measurements.csv` |
-| `make sim` | 对照 Python 验证串行点积 | `build/vectors.txt` |
-| `make synth` | 用 Yosys 综合并统计资源 | `build/synth/resources.csv` |
-| `make synth-test` | 综合、验证监测器等价性并仿真两种网表 | `build/synth/*.trace`、`build/synth/equiv.log` |
-| `make physical` | 整机放置、时钟树、布线、寄生提取与验证 | `build/physical/loom_soc.gds`、`build/physical/timing.csv` |
-| `make physical-drc` | 在最终 GDSII 上独立检查后端几何和网格 | `build/physical/layout.lyrdb` |
-| `make asic` | 映射 SKY130 HD 标准单元并在三种工况下分析时序 | `build/asic/timing.csv` |
-| `make asic-test` | 重跑 ASIC 分析，检查时序报告与标准单元网表功能 | `build/asic/mapped.trace`、各设计的 `*.rpt` |
-
-## 端到端结果
 
 ### 固定延迟与准确提示
 
@@ -85,9 +130,9 @@ Icarus Verilog 12.0 与 Verilator 5.032 对固定延迟的 1,200 批和动态延
 
 仿真计入 CPU 启动、指令执行、命令下发、外存传输、SRAM 预装、计算和结果回读。任务描述符及输入向量在计时前已放入模型，指令与数据端口独立。以上结果以时钟周期计，实际耗时还取决于物理实现的时钟频率。详见[测试负载、时间线与复现方法](docs/system.md)。
 
-## 硬件资源
+### 硬件资源
 
-### OpenROAD 物理版图
+#### OpenROAD 物理版图
 
 ![Mneme Loom 整机布线图与中心区域放大图](docs/layout.jpg)
 
@@ -95,7 +140,7 @@ PicoRV32 与点积加速器已在 SKY130 HD 平台完成放置、时钟树综合
 
 提取布线寄生参数后，同一份版图在三个标准单元工况下均满足 20 MHz 的建立与保持时间要求。慢工况的建立余量从布线前的 8.118 ns 降至 **4.568 ns**。最慢路径仍到达点积累加器的最高位。OpenROAD 最终报告布线违规和天线违规均为零，供电与地线连通。结果用于布局布线研究，尚未流片签核。详见[物理实现、工况对照与复现命令](docs/physical.md)。
 
-### ASIC 标准单元与时序
+#### ASIC 标准单元与时序
 
 在 SKY130 HD 库中，当前 SoC 映射为 **12,645 个标准单元**，单元面积合计 **0.1456 mm²**。CPU 寄存器文件和加速器数据阵列均由触发器实现，仅存储这些位就占 41.6% 的单元面积。独立加速器从简单阈值扩展到四种策略，面积增加 4.50%。再加入移位加法版的跨批历史提示，面积增加 3.08%。
 
@@ -103,7 +148,7 @@ PicoRV32 与点积加速器已在 SKY130 HD 平台完成放置、时钟树综合
 
 以上为布局布线前的估算，尚不包含实际时钟树、布线寄生和芯片外围面积。安装 `sudo apt install yosys opensta` 后运行 `make asic-test`，详见[工艺库、时序约束与完整结果](docs/asic.md)。
 
-### FPGA 资源映射
+#### FPGA 资源映射
 
 用 Yosys 0.52 将当前 SoC 映射到 Xilinx 7 系列 FPGA，得到 **1,417 个逻辑查找表、832 个触发器、1 个 DSP 和 28 个 RAM32M 分布式存储原语**。两条访存路径共用一个有符号 INT8 乘法器。PicoRV32 执行相同固件时，RTL、通用门级网表和 FPGA 网表在 7 批测试中的结果与关键事件周期一致。
 

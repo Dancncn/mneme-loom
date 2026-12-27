@@ -29,7 +29,7 @@ def check_sample(row: dict[str, int]) -> None:
             raise ValueError(f"Expected {key}={value}, measured {row}")
 
 
-def report(path: Path) -> None:
+def read_samples(path: Path) -> dict:
     samples = {}
     with path.open(encoding="ascii", newline="") as file:
         for fields in csv.DictReader(file):
@@ -45,7 +45,13 @@ def report(path: Path) -> None:
     required = {(lat, n, mode) for lat in latencies for n in uses for mode in (0, 1)}
     if samples.keys() != required:
         raise ValueError(f"Unexpected or missing cases: {samples.keys() ^ required}")
+    return samples
 
+
+def report(path: Path) -> None:
+    samples = read_samples(path)
+    uses = sorted({n for _, n, _ in samples})
+    latencies = sorted({lat for lat, _, _ in samples})
     print(" L   N |  Blocked total    avg   MAC% | Resident total    avg   MAC%")
     for latency in latencies:
         ties = []

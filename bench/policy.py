@@ -1,66 +1,33 @@
 """Compare plan-decision forms on the holdout grid: fixed, threshold, table, rule.
 
-The selector currently stores a 96-bit lookup table keyed by objective, latency
-class and N. This script asks a narrower question than bench/selection.py: for
-the same two memory paths, what is the best decision each *form* can express,
-and how much of the remaining gap is reachable at all?
-
-Four forms are fitted on the training grid only and then evaluated on the
-holdout grid:
+At a fixed latency, the measured resident path wins on a suffix of the N
+values. The boundary can vary with latency. Compare four decision forms on
+the same held-out grid:
 
   fixed       always one path.
   threshold   one `resident if N >= T` rule for every latency.
-  table       one threshold per training latency, looked up by nearest training
-              latency, which is what PLAN_BITS encodes.
+  table       the packed PLAN_BITS used by the standalone RTL selector.
   rule        `resident if N >= (latency <= knee ? high : low)`.
 
-The last form matters because the cost difference between the two paths is
-monotone in N at every latency: whichever path is cheaper for N is cheaper for
-every larger N as well. Any decision set is therefore a suffix threshold, a
-table is that threshold disaggregated per latency, and the table cannot contain
-information a threshold lacks. What differs between forms is how well the
-threshold is fitted and how cheaply it is stored.
-
-Costs for evaluation come from the timing model in bench/report.py, which the
-training grid is checked against row by row.
+Report path costs separately from the one-cycle non-overlapped ROM lookup.
+The rule is a model-only comparison with no added decision cycles.
 
 Run `make policy` or `python3 -m bench.policy build/measurements.csv`.
 """
 
-import csv
 import json
 import sys
 from itertools import product
 from pathlib import Path
 
-from bench.report import expected_counts
+from bench.report import expected_counts, read_samples
+from bench.selection import OBJECTIVES, expected_path
 from model.holdout import CASES
-from model.plans import LATENCIES, USES
+from model.plans import LATENCIES, USES, Plans, fit
 
-OBJECTIVES = ("cycles", "first_cycles")  # 0 batch-priority, 1 first-result-priority
 MAX_THRESHOLD = max(USES) + 1  # One past the training grid means "never resident".
-# The knee may only sit between two training latencies, so the split is
-# supported by data instead of being chosen next to an unmeasured region.
-KNEE_CANDIDATES = tuple([(a + b + 1) // 2 for a, b in zip(LATENCIES, LATENCIES[1:])]
-                        + [LATENCIES[-1]])
-
-
-def load_costs(path: Path) -> None:
-    """Validate the training grid against the timing model used for evaluation."""
-    seen = set()
-    with path.open(encoding="ascii", newline="") as source:
-        for row in csv.DictReader(source):
-            key = int(row["latency"]), int(row["uses"]), int(row["resident"])
-            counts = expected_counts(*key)
-            if (counts["cycles"], counts["first_cycles"]) != (
-                    int(row["cycles"]), int(row["first_cycles"])):
-                raise ValueError(f"Timing model disagrees with measured {key}")
-            if key in seen:
-                raise ValueError(f"Duplicate measurement {key}")
-            seen.add(key)
-    required = set(product(LATENCIES, USES, (0, 1)))
-    if seen != required:
-        raise ValueError(f"Unexpected or missing cases: {seen ^ required}")
+# Place the knee between measured latencies so both sides see training data.
+KNEE_CANDIDATES = tuple((a + b) // 2 for a, b in zip(LATENCIES, LATENCIES[1:]))
 
 
 def total(grid, decide, objective: int) -> int:
@@ -73,11 +40,7 @@ def decide_threshold(threshold: int):
 
 
 def decide_table(rules: dict, latencies):
-    """The shipped table: nearest training latency and an N=16 slot for N>16.
-
-    The RTL sets a bit only when residency is strictly cheaper, so exact ties go
-    to the blocked path; every fit below breaks ties the same way.
-    """
+    """Compact equivalent for known latencies, checked against PLAN_BITS in tests."""
     def decide(n: int, latency: int) -> bool:
         nearest = min(latencies, key=lambda value: abs(latency - value))
         return 0 < rules[nearest] <= min(n, 16)
@@ -90,22 +53,26 @@ def decide_rule(knee: int, high: int, low: int):
 
 def decide_best_path(objective: int):
     def decide(n: int, latency: int) -> bool:
-        mode = OBJECTIVES[objective]
-        return expected_counts(latency, n, 1)[mode] < expected_counts(latency, n, 0)[mode]
+        def score(resident):
+            counts = expected_counts(latency, n, resident)
+            return counts[OBJECTIVES[objective]], counts[OBJECTIVES[1 - objective]]
+        return score(1) < score(0)
     return decide
 
 
-def fit_threshold(objective: int) -> int:
-    grid = tuple(product(USES, LATENCIES))
-    return min(range(1, MAX_THRESHOLD + 1),
-               key=lambda t: (total(grid, decide_threshold(t), objective), -t))
+def fit_threshold(objective: int, latencies=LATENCIES) -> int:
+    """Use the other metric to break primary ties, as in model.plans.fit."""
+    grid = tuple(product(USES, latencies))
+
+    def score(t):
+        decide = decide_threshold(t)
+        return total(grid, decide, objective), total(grid, decide, 1 - objective), -t
+
+    return min(range(1, MAX_THRESHOLD + 1), key=score)
 
 
 def fit_table(objective: int) -> dict:
-    return {latency: min(range(1, MAX_THRESHOLD + 1),
-                         key=lambda t: (total(((n, latency) for n in USES),
-                                              decide_threshold(t), objective), -t))
-            for latency in LATENCIES}
+    return {latency: fit_threshold(objective, (latency,)) for latency in LATENCIES}
 
 
 def fit_rule(objective: int) -> tuple[int, int, int]:
@@ -125,43 +92,56 @@ def fit_rule(objective: int) -> tuple[int, int, int]:
 
 
 def monotone() -> bool:
-    """True when one path stays cheaper over a suffix of N at every latency."""
-    for objective in OBJECTIVES:
+    """Each measured latency can have a different resident suffix."""
+    for objective in range(len(OBJECTIVES)):
+        decide = decide_best_path(objective)
         for latency in LATENCIES:
-            signs = [expected_counts(latency, n, 1)[objective]
-                     < expected_counts(latency, n, 0)[objective] for n in USES]
+            signs = [decide(n, latency) for n in USES]
             if signs != sorted(signs):
                 return False
     return True
 
 
-def main(argv: list[str]) -> int:
-    load_costs(Path(argv[1]))
-    grid = tuple(CASES)
-    report = {"monotone_in_uses": monotone(), "objectives": {}}
-    print("Objective   Form       Bits   Mean first   Mean batch   Primary total   Gap")
-    for objective, name in enumerate(OBJECTIVES):
-        oracle = total(grid, decide_best_path(objective), objective)
-        forms = {
-            "fixed blocked": (0, lambda n, latency: 0),
-            "fixed resident": (0, lambda n, latency: 1),
-            "threshold": (8, decide_threshold(fit_threshold(objective))),
-            "table": (2 * 3 * 16, decide_table(fit_table(objective), LATENCIES)),
-            "rule": (20, decide_rule(*fit_rule(objective))),
+def compare(plans: Plans, objective: int) -> dict:
+    """Decode the actual ROM, including tie-breaks, N saturation and fallback."""
+    oracle = total(CASES, decide_best_path(objective), objective)
+    knee = fit_rule(objective)
+    forms = {
+        "fixed blocked": (0, lambda n, latency: 0),
+        "fixed resident": (0, lambda n, latency: 1),
+        "threshold": (8, lambda n, latency: expected_path(plans, 2, objective, n, latency)),
+        "table": (2 * 3 * 16, lambda n, latency: expected_path(plans, 3, objective, n, latency)),
+        "rule": (20, decide_rule(*knee)),
+    }
+    fits = {}
+    for form, (bits, decide) in forms.items():
+        first = total(CASES, decide, 1)
+        batch = total(CASES, decide, 0)
+        primary = (batch, first)[objective]
+        lookup = sum(latency != 0 for _, latency in CASES) if form == "table" else 0
+        fits[form] = {
+            "storage_bits": bits, "mean_first": first / len(CASES), "mean_batch": batch / len(CASES),
+            "primary": primary, "gap": primary - oracle, "lookup_cycles": lookup,
+            "primary_with_lookup": primary + lookup, "gap_with_lookup": primary + lookup - oracle,
         }
-        entry = {"oracle_primary": oracle, "fits": {}}
-        for form, (bits, decide) in forms.items():
-            first = total(grid, decide, 1)
-            batch = total(grid, decide, 0)
-            primary = (batch, first)[objective]
-            entry["fits"][form] = {"storage_bits": bits, "mean_first": first / len(grid),
-                                   "mean_batch": batch / len(grid), "primary": primary,
-                                   "gap": primary - oracle}
-            print(f"{name:11} {form:14} {bits:4} {first/len(grid):12.3f}"
-                  f" {batch/len(grid):12.3f} {primary:13} {primary - oracle:5}")
+    return {"oracle_primary": oracle, "fits": fits, "knee_rule": knee}
+
+
+def main(argv: list[str]) -> int:
+    path = Path(argv[1])
+    read_samples(path)  # Check the evaluation model against all measured training rows.
+    plans = fit(path)
+    report = {"monotone_in_uses": monotone(), "objectives": {}}
+    print("Objective     Form           Bits  Path first  Path batch  Path total  Lookup  With lookup  Gap")
+    for objective, name in enumerate(OBJECTIVES):
+        entry = compare(plans, objective)
+        for form, row in entry["fits"].items():
+            print(f"{name:13} {form:14} {row['storage_bits']:4} {row['mean_first']:11.3f}"
+                  f" {row['mean_batch']:11.3f} {row['primary']:11} {row['lookup_cycles']:7}"
+                  f" {row['primary_with_lookup']:12} {row['gap_with_lookup']:4}")
         report["objectives"][name] = entry
-    report["note"] = ("with two monotone paths every decision set is a suffix "
-                      "threshold in N, so a table cannot beat a threshold and pays storage")
+    report["note"] = ("A resident suffix at each latency allows different thresholds across "
+                      "latencies. The table pays one cycle per known latency without overlap.")
     print(f"Monotone in N: {report['monotone_in_uses']}")
     print(report["note"])
     if len(argv) > 2:

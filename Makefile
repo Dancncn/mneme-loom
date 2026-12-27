@@ -8,7 +8,7 @@ SOC_RTL = $(SELECT_RTL) rtl/loom_mmio.sv rtl/loom_soc.sv rtl/read_latency.sv ven
 
 .PHONY: test model-test sim vectors measure bench plans policy holdout select firmware soc-build system crosscheck dynamic monitor area area-soc
 
-test: model-test sim bench select system dynamic
+test: model-test sim bench policy verify select system dynamic
 
 model-test:
 	$(PYTHON) -m unittest discover -s tests -v
@@ -28,7 +28,14 @@ measure:
 bench: measure
 	$(PYTHON) bench/report.py build/measurements.csv
 
-plans: measure
+.PHONY: verify verify-check
+verify: measure
+	$(PYTHON) -m bench.verify
+
+verify-check: measure
+	$(PYTHON) -m bench.verify --check
+
+plans: verify
 	$(PYTHON) -m model.plans build/measurements.csv build/plans.svh
 
 policy: measure
@@ -118,6 +125,55 @@ crosscheck: system dynamic
 	cmp build/system.csv build/verilator/build/system.csv
 	cmp build/dynamic.csv build/verilator/build/dynamic.csv
 	cmp build/trace.csv build/verilator/build/trace.csv
+
+# ---- Retrieval engine ------------------------------------------------------
+SCAN_RTL = rtl/scan_ram.sv rtl/scan_array.sv rtl/scan_topk.sv rtl/scan_residency.sv rtl/scan_engine.sv
+SCAN_SOC = $(SCAN_RTL) rtl/scan_soc.sv vendor/picorv32/picorv32.v
+SCAN_ENV = SCAN_SIM="$(SCAN_SIM)" BASELINE_SIM="$(BASELINE_SIM)"
+SCAN_SIM ?= build/scan/Vtb_scan_soc
+BASELINE_SIM ?= build/scan/Vtb_scan_baseline
+SCAN_CASES ?= 200
+VERILATE = verilator --binary --timing -O3 -Wno-fatal -Wno-lint -Wno-style --x-assign 0
+
+.PHONY: scan-firmware scan-icarus scan-verilator scan-lint scan-test scan-crosscheck retrieval activity scan-asic
+
+scan-firmware:
+	mkdir -p build/scan
+	set -e; for job in "scan firmware rv32i" "baseline baseline rv32im"; do set -- $$job; \
+		$(RISCV_PREFIX)as -march=$$3 -mabi=ilp32 -o build/scan/$$1.o firmware/$$1.S; \
+		$(RISCV_PREFIX)ld -m elf32lriscv -Ttext=0 -e _start -o build/scan/$$1.elf build/scan/$$1.o; \
+		$(RISCV_PREFIX)objcopy -j .text -O binary build/scan/$$1.elf build/scan/$$1.bin; \
+		$(PYTHON) firmware/image.py build/scan/$$1.bin build/scan/$$2.hex; done
+
+scan-icarus: scan-firmware
+	iverilog -g2012 -s tb_scan_soc -o build/scan/tb.vvp $(SCAN_SOC) tb/tb_scan_soc.sv
+
+# Verilator's generated makefiles require a path without spaces.
+scan-verilator: scan-firmware
+	set -e; obj=$$(mktemp -d /tmp/mneme-scan.XXXXXXXX); trap 'rm -rf -- "$$obj"' EXIT; \
+		$(VERILATE) --top-module tb_scan_soc --Mdir "$$obj/soc" $(SCAN_SOC) tb/tb_scan_soc.sv; \
+		$(VERILATE) --top-module tb_scan_baseline --Mdir "$$obj/base" vendor/picorv32/picorv32.v tb/tb_scan_baseline.sv; \
+		cp "$$obj/soc/Vtb_scan_soc" "$$obj/base/Vtb_scan_baseline" build/scan/
+
+scan-lint:
+	verilator --lint-only -Wall --timing -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL --top-module scan_engine $(SCAN_RTL)
+
+# Random collections and plans: every result and every timestamp.
+scan-test: scan-verilator
+	$(SCAN_ENV) $(PYTHON) -m bench.fuzz $(SCAN_CASES)
+
+# The same random cases on both simulators must leave identical event logs.
+scan-crosscheck: scan-icarus scan-verilator
+	$(PYTHON) -m bench.fuzz 12 "vvp build/scan/tb.vvp" "$(SCAN_SIM)"
+
+retrieval: scan-verilator
+	$(SCAN_ENV) $(PYTHON) -m bench.retrieval
+
+activity: scan-icarus
+	SCAN_SIM="vvp build/scan/tb.vvp" $(PYTHON) -m bench.activity
+
+scan-asic:
+	$(PYTHON) synth/scan.py $(SCAN_RTL)
 
 # Generic gate counts. Yosys maps to technology-independent cells, so the totals
 # say nothing about a specific library, but they bound the design's magnitude.

@@ -93,7 +93,7 @@ write_verilog -simple-lhs -noattr -noexpr -nodec {directory}/mapped.v
             "ff": sum(n for k, n in counts.items() if "dfxtp" in k)}
 
 
-def analyze(directory, top, corner, stats, period):
+def analyze(directory, top, corner, stats, period, constants=()):
     log = directory / f"{corner}_{period:g}ns.rpt"
     with log.open("w") as output:
         subprocess.run(["sta", "-no_init", "-no_splash", "-exit", "../../../synth/sta.tcl"],
@@ -110,6 +110,10 @@ def analyze(directory, top, corner, stats, period):
         # The only endpoint without a timing path is a verified constant.
         if (directory.name == "threshold" and line == "Warning: There is 1 unconstrained endpoint."
                 and lines[i + 1].strip() == "prepared_hit"):
+            continue
+        # Output bits tied to a constant have no timing path either.
+        found = re.match(r"Warning: There (?:is|are) (\d+) unconstrained endpoints?\.", line)
+        if found and constants and {x.strip() for x in lines[i + 1:i + 1 + int(found[1])]} <= constants:
             continue
         if line.startswith(("Error", "Warning")):
             raise ValueError(f"{log}: {line}")

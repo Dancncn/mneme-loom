@@ -1,5 +1,7 @@
 # 验证器规格（Verifier Spec）
 
+> [PR #3 原稿](https://github.com/Dancncn/mneme-loom/blob/86a905f/docs/verifier-spec.md)提出了判决规则。本文第 6 节按仿真和穷举结果修订。首版 C2 证书用 `make verify` 复现，[验证记录](verifier.md)列出已覆盖的条件。带索引与 Top-K 的检索实验使用独立格式。
+
 本文件定义四层分工中的**验证器**。它取代 `docs/intent.md` 中"智能 SRAM 单接口"的定位，
 与 `docs/architecture.md` 的 72 拍预算表并存（后者描述的是 v0 引擎，本文件描述判决规则）。
 
@@ -39,8 +41,7 @@
 | A2 | 计划在守卫域内可行 | 上界失效，可能超时 |
 | A3 | 最优性仅相对代价模型成立 | "最优"退化为"模型内最优"，必须写明 |
 
-A1 是全栈的单点故障。`bench/report.py::expected_counts()` 与 RTL 的逐拍一致，
-是本仓库中唯一已被证明的部分；验证器的一切效力都建立在它之上。
+A1 是全栈的单点故障。现阶段通过 RTL 重放检查周期模型，仅对已声明的仿真条件给出证据。尚无硅上测量。
 
 ---
 
@@ -62,17 +63,18 @@ guard        计划成立的条件集合（实测带宽、时钟、温度、容�
 
 ## 4. 证书格式
 
-机器可读，JSON。字段缺失即拒收（不是警告，是拒绝加载）。
+以下 JSON 用于说明核心字段。实际文件还含计划参数、硬件标识与记录校验和，缺少必填字段时拒绝整组加载。示例时钟为测试台设置。
 
 ```json
 {
   "schema": "mneme.verifier/v1",
   "plan_id": "sha256:...",
   "graph": {"class": "C2", "M": 64, "N": 64, "dtype": "int8"},
+  "plan": {"resident": 1, "tile": 16, "depth": 2},
   "guard": {
-    "tile_fetch_cycles": {"min": 8, "max": 16},
+    "tile_fetch_cycles": {"min": 5, "max": 8},
     "lanes": 1,
-    "clock_mhz": {"min": 200, "max": 400}
+    "clock_mhz": {"min": 100, "max": 100}
   },
   "bounds": {
     "ub_cycles": 4641,
@@ -82,14 +84,14 @@ guard        计划成立的条件集合（实测带宽、时钟、温度、容�
   },
   "witness": {
     "method": "closed_form",
-    "expression": "fetch + max(3*fetch, 48) + 16",
+    "expression": "1 + preload + N * (F + max(3 * F, 48) + 16)",
     "derivation": "pipeline: exposed_head + max(stream, compute) + exposed_tail"
   },
   "replay": {"sim_hash": "...", "rtl_hash": "...", "match": true},
   "verdict": "CERTIFIED_OPTIMAL",
   "epsilon": 0.02,
   "issued_at": "2026-12-25T00:00:00Z",
-  "verifier_version": "0.1.0"
+  "verifier_version": "0.3.0"
 }
 ```
 
@@ -151,22 +153,26 @@ LB = 暴露头 + max(余下搬迁, 余下计算) + 暴露尾
 
 ### 6.2 三类实例化
 
-`fetch` = 单块搬迁周期（等于模型中的 `latency + 4`），`tile` = 每块元素数，`lanes` = 并行乘加数。
+设每次搬入一个操作数的一块需 B 拍。v0 上 B 等于 `latency + 4`。下式假设两槽双缓冲、按整块交付、尾块补齐，并且两笔点积之间没有预取重叠。
 
 ```
-C1  LB = fetch + max((⌈M/tile⌉-1)·fetch, (⌈M/tile⌉-1)·tile/lanes) + tile/lanes
-C2  LB = 1 + M/tile·fetch + N·(fetch + max((⌈M/tile⌉-1)·fetch, (⌈M/tile⌉-1)·tile/lanes) + tile/lanes)
-C3  LB = ⌈(N-1)/p⌉ + ⌈log2 p⌉        （p = 并行比较器数；p=1 时退化为 N-1）
+T = ⌈M/tile⌉, C = ⌈tile/lanes⌉
+D(F) = F + max((T-1)·F, (T-1)·C) + C
+C1  LB = D(B)
+C2  LB = 1 + preload + N·D(F)
+    驻留时 preload = T·B, F = B
+    分块时 preload = 0,   F = 2·B
+C3  R(1) = 0, R(N) = 1 + R(N - min(p, ⌊N/2⌋))
 ```
 
-`C2` 中的 `N·` 项是批处理；`1 +` 是命令周期。
+C2 的首拍用于命令握手。C3 每轮最多同时比较 p 对互不重叠的候选。原式将比较轮数与树深直接相加，N=2、p=4 时给出 3 拍，实际只需 1 拍。
 
 ### 6.3 在 v0 引擎上的紧性
 
 v0 引擎：`lanes = 1`、`tile = 16`、`M = 64`，于是 `C2` 化为
 
 ```
-LB = 1 + preload + N·(fetch + max(3·fetch, 48) + 16)
+LB = 1 + preload + N·(F + max(3·F, 48) + 16)
 ```
 
 而实测模型 [`bench/report.py::expected_counts`](../bench/report.py) 为
@@ -175,16 +181,16 @@ LB = 1 + preload + N·(fetch + max(3·fetch, 48) + 16)
 dot = fetch + 3·max(16, fetch) + 16
 ```
 
-两者在 `fetch ≤ 16` 时相同；在 `fetch > 16` 时，`max(3·fetch, 48) = 3·fetch` 而
-`3·max(16, fetch) = 3·fetch`，**仍然相同**。
+代码中的 `fetch` 是相应路径的 F。由于 `max(3·F, 48) = 3·max(16, F)`，两式相同。
 
 因此在 `latency ∈ {4, 8, 12}`、`N ∈ {1..16, 32, 64}`、两种模式下共 **108 个实测点**上，
-下界与实测**全部取等**（`gap = 0`）。这不是巧合：v0 引擎恰好是流水线下界的紧实现。
+下界与实测**全部取等**（`gap = 0`）。这里固定了访存路径。允许两条路径竞争时，有 56 个点最快或并列最快。原稿对两条路径统一取 F=B 且均预装，只在 56 个点取等，另有 4 个点超过可行代价。
 
 这是验证器的第一个已证实例，可复现：
 
 ```sh
-make bench          # 逐拍校验 108 个点
+make verify         # 运行 RTL，签发并回读 108 份证书
+make verify-check   # 重放现有证书，漂移时拒绝整组加载
 ```
 
 ### 6.4 什么时候需要 LP 松弛
@@ -208,11 +214,10 @@ def certify(graph, plan, epsilon=0.02, budget_ms=1000):
     if cls is None:
         raise Reject("E100", "graph class not in whitelist")
 
+    ub = oracle(graph, plan)                             # 先取得可行代价
     lb = closed_form_lb(cls, graph, plan.guard)          # O(1)
     if lb is None:
         lb = dual_lb(cls, graph, plan.guard, budget_ms)  # 毫秒级，不分支
-
-    ub = oracle(graph, plan)                             # 精确，O(|V|+|E|)
 
     gap = 0.0 if ub == lb else (ub - lb) / ub
     if gap == 0.0:
@@ -253,16 +258,14 @@ def certify(graph, plan, epsilon=0.02, budget_ms=1000):
 
 ## 9. 与现有仓库的映射
 
-| 规格中的概念 | 现有实现 | 缺口 |
+| 规格中的概念 | 现有实现 | 覆盖范围 |
 | --- | --- | --- |
 | `oracle` | [`bench/report.py::expected_counts`](../bench/report.py) | 只覆盖两种访存路径 |
-| 有界域枚举证明 | [`tests/test_plans.py`](../tests/test_plans.py) 的穷举 | 未输出证书 |
-| 逐拍一致性 | `make bench`（108 点）、`make crosscheck`（双仿真器） | 未进入判决流程 |
-| 计划对象 | [`model/plans.py::Plans`](../model/plans.py) | 只有 3 个字段，无 `guard`/`lb`/`replay` |
-| 图类 | 无 | 需新增 `classify()` |
-
-扩展顺序：把 `Plans` 扩成带 `guard` 与 `bounds` 的证书 → 实现 `classify()` 与 `closed_form_lb()` →
-用 108 个实测点做回归（必须全部 `gap = 0`）→ 再引入 `C1`/`C3` 与 LP 松弛。
+| 有界域枚举 | [首版签发与回读](../bench/verify.py) | 108 份证书的 864 个恒定延迟组合 |
+| 逐拍一致性 | `make verify`、`make verify-check` | 双仿真器的系统级回归另见 `make crosscheck` |
+| 计划对象 | [ROM 生成器](../model/plans.py) 与[验证器](../model/verifier.py) | 证据在离线端保存，首版 ROM 只存决策位 |
+| 图类 | [`classify` 与 `closed_form_lb`](../model/verifier.py) | C1、C2、C3，首版实测签发覆盖 C2 |
+| 驻留对偶 | [检索扩展](../model/scan_bounds.py) | 支持预算中断，独立于 v1 白名单 |
 
 ---
 
