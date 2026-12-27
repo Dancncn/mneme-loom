@@ -397,8 +397,8 @@ class Device:
         attempt = pop + (POP_TO_START if deadline is None else POP_TO_REALTIME)
         fire = self._idle(bell, q.latency, q.interval, attempt, False)
         self.queries += 1
-        query_ok = deadline is None or self._query_ok(q)
-        if deadline is not None and not (query_ok and self._admit(q.task, deadline)):
+        query_ok = self._query_ok(q)
+        if not query_ok or (deadline is not None and not self._admit(q.task, deadline)):
             last, cost = fire, None
             self.idle_from = fire + 1
             if query_ok:

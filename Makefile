@@ -135,7 +135,17 @@ BASELINE_SIM ?= build/scan/Vtb_scan_baseline
 SCAN_CASES ?= 200
 VERILATE = verilator --binary --timing -O3 -Wno-fatal -Wno-lint -Wno-style --x-assign 0
 
-.PHONY: scan-dram dram dram-test dram-real dram-contract dram-lead scan-firmware scan-icarus scan-verilator scan-lint scan-test scan-crosscheck retrieval activity scan-asic
+.PHONY: scan-dram dram dram-test dram-real dram-contract dram-lead scan-firmware scan-icarus scan-verilator scan-lint scan-test scan-crosscheck retrieval activity scan-asic scan-rtl-test scan-safety
+
+# Direct scan_engine safety regression. Needs only Icarus Verilog (no RISC-V
+# assembler, Verilator or firmware hex build).
+scan-rtl-test: scan-safety
+
+scan-safety:
+	mkdir -p build/scan_rtl
+	iverilog -g2012 -Wall -s tb_scan_safety -o build/scan_rtl/safety.vvp $(SCAN_RTL) tb/tb_scan_safety.sv
+	vvp build/scan_rtl/safety.vvp
+
 
 scan-firmware:
 	mkdir -p build/scan
