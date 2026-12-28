@@ -1,6 +1,8 @@
 # 设计预期与目标架构
 
-[项目首页](../README.md) · [检索引擎](retrieval.md) · [首版架构与资源](architecture.md) · [策略对照](alignment.md) · [验证规则](verifier-spec.md)
+[项目首页](../README.md) · [检索引擎](retrieval.md) · [架构 v2](channels-v2.md) · [首版架构与资源](architecture.md) · [策略对照](alignment.md) · [验证规则](verifier-spec.md)
+
+> **状态**：本文的三个问题与目标架构描述 v1。第三问（复用离线计划所省的周期能否覆盖存储、首次配置与运行时决策成本）已有结论：**不能**——净 −0.056%（完整写表）/ +0.190%（只写非默认行），p99 3,391→3,392。目标架构已由[架构 v2](channels-v2.md) 取代：单宽口改为 N 通道，计划表删除。以下实测结论仍然有效，保留为证据。
 
 ## 问题
 
