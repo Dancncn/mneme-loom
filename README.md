@@ -71,6 +71,13 @@ make retrieval
 
 检索实验使用 Verilator 5.032 测试。运行 `make retrieval` 会完成训练、重放、上界检查和策略对比，在本次 24 线程环境中约需 2 分钟。
 
+只安装 `iverilog` 和 Python 时（无需 RISC-V 汇编器或 Verilator），可单独运行主检索引擎的安全与双变体回归：
+
+```sh
+make scan-rtl-test   # 固定计划合法性、非实时 query_ok 拒绝、EXEC_ONLY/EXEC_PROF 逐拍等价
+make model-test      # Python 周期模型、守卫、上下界与证书单元测试
+```
+
 `make system` 运行首版点积原型，依次完成访存采样、计划生成、固件汇编与链接、系统仿真和结果校验。预期输出包含 `1200 measured jobs, 10080 results read and published`。Windows 用户安装好 WSL 依赖后可在 PowerShell 中运行 `wsl.exe -d Ubuntu -- make system`。
 
 | 命令 | 用途 | 主要输出 |
