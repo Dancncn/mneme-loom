@@ -6,6 +6,7 @@ backend. Scan experiments have their own schema and cannot enter admit().
 
 import hashlib
 import json
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -43,7 +44,11 @@ def classify(graph: list) -> dict:
     if (set(node) == {"op", "n", "k"} and node["op"] == "top"
             and positive(node["n"]) and positive(node["k"]) and node["k"] == 1):
         return {"class": "C3", "N": node["n"]}
-    raise Reject("E100", "malformed graph or operator outside the v1 whitelist")
+    if (set(node) == {"op", "m", "n", "channels", "width"} and node["op"] == "scan"
+            and all(positive(node[k]) for k in ("m", "n", "channels", "width"))):
+        return {"class": "C4", "M": node["m"], "N": node["n"],
+                "C": node["channels"], "W": node["width"]}
+    raise Reject("E100", "malformed graph or operator outside the whitelist")
 
 
 def comparisons_bound(n: int, ports: int) -> int:
@@ -64,6 +69,8 @@ def closed_form_lb(graph, *, fetch=1, tile=16, lanes=1, ports=1, resident=False)
     info = classify(graph)
     if info["class"] == "C3":
         return comparisons_bound(info["N"], ports)
+    if info["class"] == "C4":
+        return scan_bound(info["M"], info["N"], info["C"], info["W"])
     if not all(map(positive, (fetch, tile, lanes))):
         raise Reject("E100", "invalid pipeline geometry")
     blocks = (info["M"] + tile - 1) // tile
@@ -230,3 +237,58 @@ def admit(record, hardware, *, latency, uses, deadline, clock_mhz=100, lanes=1,
             or request_stalls != 0 or response_gaps != 0 or ub > deadline):
         raise Reject("E200", "v0 guard or deadline violated")
     return mode
+
+
+# ---- v2: one query broadcast to N channels (docs/channels-v2.md) -----------
+
+
+def scan_bound(m: int, n: int, channels: int, width: int) -> int:
+    """C4. Each channel streams its share of the corpus at W bytes per cycle,
+    then one command cycle and ceil(log2 C) merge stages follow.
+
+    With m = width (one vector per cycle per channel) and n = channels * vecs,
+    this reduces to vecs + ceil(log2 channels) + 1, which is the latency the
+    RTL in rtl/scan_channels.sv actually takes.
+    """
+    if not all(map(positive, (m, n, channels, width))):
+        raise Reject("E100", "invalid scan shape")
+    stream = math.ceil(m * n / (channels * width))
+    return stream + (channels - 1).bit_length() + 1
+
+
+def _scan_fields(m: int, n: int, channels: int, width: int):
+    info = classify([{"op": "scan", "m": m, "n": n, "channels": channels, "width": width}])
+    graph = {**info, "dtype": "int8"}
+    plan = {"channels": channels, "width": width, "lanes": width, "single_query": True}
+    guard = {"channels": channels, "width": width,
+             "per_channel_bytes": math.ceil(m * n / channels),
+             "clock_mhz": {"min": 100, "max": 100}, "single_query": True}
+    witness = {"method": "closed_form",
+               "expression": "ceil(M*N/(C*W)) + ceil(log2 C) + 1",
+               "derivation": "C-way split scan, one command cycle, log2 C merge stages"}
+    return graph, plan, guard, witness
+
+
+def certify_scan(m, n, channels, width, replay, ub=None, broken=None):
+    """C4 certificate. The v2 engine realises the bound exactly, so ub defaults
+    to lb; pass a measured ub to record slack."""
+    graph, plan, guard, witness = _scan_fields(m, n, channels, width)
+    lb = scan_bound(m, n, channels, width)
+    return issue(SCHEMA, graph, plan, guard, lb if ub is None else ub, lb,
+                 witness, replay, broken)
+
+
+def admit_scan(record, hardware, *, m, n, channels, width, deadline,
+               clock_mhz=100, realtime=True):
+    """Return True only for a matching scan shape and a sufficient deadline."""
+    validate(record, SCHEMA, hardware, realtime)
+    expected = _scan_fields(m, n, channels, width)
+    actual = tuple(record[k] for k in ("graph", "plan", "guard", "witness"))
+    if digest(expected) != digest(actual):
+        raise Reject("E300", "invalid scan graph, plan, guard or witness")
+    if record["bounds"]["lb_cycles"] != scan_bound(m, n, channels, width):
+        raise Reject("E300", "scan bound inconsistent with the plan")
+    if (not all(map(positive, (m, n, channels, width, deadline)))
+            or clock_mhz != 100 or record["bounds"]["ub_cycles"] > deadline):
+        raise Reject("E200", "scan guard or deadline violated")
+    return True

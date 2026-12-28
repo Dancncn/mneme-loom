@@ -224,6 +224,9 @@ E0 已完成。结论：**存在区间非空，但边界由引脚与面积决定
 限制：`VECS = 8` 只是验证参数，不代表容量；累加器为 32 位有符号；同一时刻只有一条查询在飞，
 归并期间再次启动会破坏结果。
 
+C4 已接入验证器：`scan_bound(M, N, C, W)` 与上表两行实测延迟取等，`certify_scan` 签发
+`CERTIFIED_OPTIMAL`，`admit_scan` 按截止期准入。因此 v2 的通道配置不只是可测，也是可签发的。
+
 ---
 
 ## 10. 不承诺
@@ -243,5 +246,5 @@ E0 已完成。结论：**存在区间非空，但边界由引脚与面积决定
 | `rtl/dot64_mem.sv` 单通道 | 参数化 `(L, W, C)` 的通道切片，实例化 `N` 次 |
 | `rtl/dot64_select.sv` LUT | 删除；保留 `synth/plan_cost.sv` 作为负结果证据 |
 | `bench/retrieval.py` 单引擎 | 加 `N` 参数，输出 §5 的曲线 |
-| `model/verifier.py` | 图类增加通道维度；`guard` 增加 `N`、`W` |
+| `model/verifier.py` | ~~图类增加通道维度~~ **已完成**：C4 + `scan_bound` + `certify_scan` / `admit_scan` |
 | `model/plans.py` | 归档为负结果，不再进入主流程 |
