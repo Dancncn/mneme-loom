@@ -6,7 +6,7 @@ LAYOUT_PYTHON ?= $(PYTHON)
 SELECT_RTL = rtl/dot64.sv rtl/dot64_mem.sv rtl/dot64_select.sv
 SOC_RTL = $(SELECT_RTL) rtl/loom_mmio.sv rtl/loom_soc.sv rtl/read_latency.sv vendor/picorv32/picorv32.v
 
-.PHONY: test model-test sim vectors measure bench plans policy holdout select firmware soc-build system crosscheck dynamic monitor area area-soc
+.PHONY: test model-test sim vectors measure bench plans policy holdout select firmware soc-build system crosscheck dynamic monitor area area-soc channels
 
 test: model-test sim bench policy verify select system dynamic
 
@@ -27,6 +27,10 @@ measure:
 
 bench: measure
 	$(PYTHON) bench/report.py build/measurements.csv
+
+# E0: sweep the N-channel model before any RTL exists (docs/channels-v2.md).
+channels:
+	$(PYTHON) -m bench.channels build/channels.csv
 
 .PHONY: verify verify-check
 verify: measure
