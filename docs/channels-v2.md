@@ -245,6 +245,6 @@ C4 已接入验证器：`scan_bound(M, N, C, W)` 与上表两行实测延迟取�
 | --- | --- |
 | `rtl/dot64_mem.sv` 单通道 | 参数化 `(L, W, C)` 的通道切片，实例化 `N` 次 |
 | `rtl/dot64_select.sv` LUT | 删除；保留 `synth/plan_cost.sv` 作为负结果证据 |
-| `bench/retrieval.py` 单引擎 | 加 `N` 参数，输出 §5 的曲线 |
+| `bench/retrieval.py` 单引擎 | ~~加 `N` 参数~~ **已完成**：`--channels` / `--width`，用 `scan_bound` 对同样的 `scanned` 拍投影，`--channels 1` 时输出不变 |
 | `model/verifier.py` | ~~图类增加通道维度~~ **已完成**：C4 + `scan_bound` + `certify_scan` / `admit_scan` |
 | `model/plans.py` | 归档为负结果，不再进入主流程 |

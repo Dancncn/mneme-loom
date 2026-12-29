@@ -9,7 +9,7 @@ import copy
 import csv
 import json
 import os
-import sys
+import argparse
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -157,7 +157,7 @@ def replay_plans(collections, train):
     return evidence
 
 
-def main(directory: Path) -> None:
+def main(directory: Path, channels: int = 1, width: int = 64) -> None:
     started = time.time()
     collections, base = corpus()
     train, base = S.sessions(collections, 300, 1, base)
@@ -286,6 +286,18 @@ def main(directory: Path) -> None:
                               for name in ("software", "vector_model")}
     print(json.dumps(compare))
 
+    # C4: the same corpus beats spread across channels. scan_bound is the closed
+    # form the RTL in rtl/scan_channels.sv matches exactly, so this is a
+    # projection of measured traffic, not a second performance model.
+    if channels > 1:
+        beats = [r["scanned"] for r in done["holdout/table"]["records"] if r["scanned"]]
+        projected = [V.scan_bound(b * 64, 1, channels, width) for b in beats]
+        engine_p99 = percentile(ours, 0.99)
+        print(f"C4 projection, {channels} channels x {width} B over the same "
+              f"{sum(beats)} corpus beats: mean {sum(projected) / len(projected):.1f} cycles, "
+              f"p99 {percentile(projected, 0.99)} cycles, "
+              f"{engine_p99 / percentile(projected, 0.99):.2f}x shorter than engine p99")
+
     # Dual bound: how far a trained template can be from the best page placement.
     placement, clock = [], []
     for sig in sorted(pages):
@@ -326,4 +338,11 @@ def main(directory: Path) -> None:
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", nargs="?", type=Path, default=ROOT)
+    parser.add_argument("--channels", type=int, default=1,
+                        help="C4 channel count; 1 keeps the v1 output unchanged")
+    parser.add_argument("--width", type=int, default=64,
+                        help="bytes per cycle per channel for the C4 projection")
+    arguments = parser.parse_args()
+    main(arguments.directory, arguments.channels, arguments.width)
