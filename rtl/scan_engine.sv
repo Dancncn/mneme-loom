@@ -56,7 +56,7 @@ module scan_engine (
     //             1'b0, depth[1:0], pages[4:0]}. The certified bound is the only
     // field a deadline is ever compared with.
     localparam logic [31:0] BASELINE = 32'h0000_0340; // Four 16-beat bursts, no pages.
-    logic [1:0] policy;                      // 0 fixed, 1 threshold, 2 table.
+    logic [1:0] policy;                      // 0 fixed, 1 threshold (default), 2 table.
     logic learn, background;
     logic [7:0] threshold;
     logic [3:0][11:0] guard;                 // {beat spacing, latency} limit per class.
@@ -66,19 +66,20 @@ module scan_engine (
     logic [3:0] rate;
     logic [11:0] lag;
     logic [1:0] plan_class;                  // Service class the plan was chosen for.
-    logic [31:0] fixed_plan, plan, table_q;
+    logic [31:0] fixed_plan, plan, table_q, fixed_word;
+    logic valid_word;
     logic [15:0] deadline;
     logic [8:0] scale;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            policy <= '0; learn <= 1'b0; background <= 1'b0; threshold <= '0;
+            policy <= 2'd1; learn <= 1'b0; background <= 1'b0; threshold <= '0;
             fixed_plan <= BASELINE;
             deadline <= '0; scale <= 9'd128;
             guard <= '0;
             contract <= 1'b0; rate <= '0; lag <= '0;
         end else begin
             if (we_ctrl) {threshold, background, learn, policy} <= {cfg_wdata[15:8], cfg_wdata[3:0]};
-            if (we_fixed) fixed_plan <= {19'd0, cfg_wdata[12:0]};
+            if (we_fixed) fixed_plan <= fixed_word;
             if (we_deadline) deadline <= |cfg_wdata[31:16] ? 16'd0 : cfg_wdata[15:0];
             if (we_scale) scale <= cfg_wdata[8:0];
             if (we_contract) begin
@@ -147,7 +148,6 @@ module scan_engine (
     logic served;                            // Contract monitor, see below.
     logic [11:0] max_late;
     logic [9:0] scrub;
-    logic valid_word;
     logic [11:0] limit;
     logic [31:0] direct_plan;
     logic [3:0] lookup_sig;
@@ -174,19 +174,23 @@ module scan_engine (
     assign guard_ok     = contract ? served && rate != 0 && max_late <= lag
                           : latency_known && seen_latency != 0 && seen_latency <= limit[7:0]
                           && seen_interval != 0 && seen_interval <= {1'b0, limit[11:8]};
-    // Signature bit 0 selects a topic profile within the same collection.
-    assign reject       = cfg_wdata[31] && !(query_ok && table_session && policy == 2'd2
+    // Signature bit 0 selects a topic profile within the same collection. A
+    // malformed descriptor is refused in every policy; only a well-formed
+    // real-time query additionally needs a certified table plan.
+    assign reject       = !query_ok || (cfg_wdata[31] && !(table_session && policy == 2'd2
                           && lookup_sig[3:1] == cfg_wdata[22:20] && plan[13] && guard_ok
-                          && plan[31:16] != 0 && plan[31:16] <= deadline);
+                          && plan[31:16] != 0 && plan[31:16] <= deadline));
 
     // Clear unknown/stale rows in parallel with the directory's reset sweep.
     // Delay early plan writes until the sweep is done. The only depth/burst
-    // combination that overflows the 64-beat buffer is 8 x 16.
+    // combination that overflows the 64-beat buffer is 8 x 16. Fixed-plan writes
+    // obey the same word rules as the table and fall back to BASELINE.
     always_ff @(posedge clk)
         if (!rst_n) scrub <= '0;
         else if (!scrub[9]) scrub <= scrub + 10'd1;
     assign valid_word = cfg_wdata[15:14] == 0 && !cfg_wdata[7] && cfg_wdata[11:10] != 3
                         && cfg_wdata[4:0] <= 28 && !(&{cfg_wdata[9:8], cfg_wdata[6:5]});
+    assign fixed_word = valid_word ? {19'd0, cfg_wdata[12:0]} : BASELINE;
     scan_ram #(.WIDTH(32), .DEPTH(512)) plan_ram (
         .clk(clk), .we(we_plan || !scrub[9]), .waddr(scrub[9] ? cfg_addr[10:2] : scrub[8:0]),
         .wdata(scrub[9] && valid_word ? cfg_wdata : BASELINE),
@@ -200,7 +204,7 @@ module scan_engine (
         else if (session_go)
             plan <= direct_plan;
         else if (we_fixed)
-            plan <= {19'd0, cfg_wdata[12:0]};
+            plan <= fixed_word;
         if (session_fire) lookup_sig <= cfg_wdata[11:8];
         if (!rst_n || we_ctrl || we_fixed || we_task || we_guard || we_contract || we_plan || we_list || we_scale)
             table_session <= 1'b0;

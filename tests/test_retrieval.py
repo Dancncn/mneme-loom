@@ -1,7 +1,7 @@
 import random
 import unittest
 
-from bench.simulate import TABLE, Setup, boot_image, memory_image, predict, select
+from bench.simulate import TABLE, THRESHOLD, Setup, boot_image, memory_image, predict, select
 from model.encoding import GUARD, Session, bucket_of, decode, plan_word, service_class
 from model.engine import Device, Plan, run_query
 from model.retrieval import BEAT, SHAPES, Query, Shape, corpus, exhaustive, search, top, trace
@@ -43,6 +43,15 @@ class Retrieval(unittest.TestCase):
         self.assertLessEqual(sum(s.lists for s in SHAPES), 512)
         collections, _ = corpus(SHAPES[:1])
         self.assertEqual(boot_image(collections, Setup())[-1], 0)
+
+    def test_default_policy_is_simple_threshold(self):
+        setup = Setup()
+        self.assertEqual(setup.policy, THRESHOLD)
+        session = Session(0, [Query(0, [], 24, 1, 0)] * 8)
+        with_pages = Setup(policy=THRESHOLD, pages=12, threshold=4)
+        below = Setup(policy=THRESHOLD, pages=12, threshold=20)
+        self.assertEqual(select(with_pages, session, None)[0][1], 12)
+        self.assertEqual(select(below, session, None)[0][1], 0)
 
 
 class BackgroundLoading(unittest.TestCase):

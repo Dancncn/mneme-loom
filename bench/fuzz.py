@@ -8,9 +8,10 @@ latency and result back-pressure, where only the results are checked.
 import os
 import random
 import sys
+from dataclasses import replace
 
-from bench.simulate import (FIXED, ROOT, TABLE, THRESHOLD, Setup, check, predict, simulate,
-                            write_inputs)
+from bench.simulate import (FIXED, ROOT, TABLE, THRESHOLD, Setup, check, memory_image, predict,
+                            simulate, write_inputs)
 from model.encoding import Session, plan_word
 from model.engine import Plan, probe_range
 from model.retrieval import SERVICE, Query, Shape, corpus, search, trace
@@ -122,8 +123,77 @@ def check_guard():
     print(f"PASS: {len(expected)} directed guard decisions")
 
 
+def check_malformed():
+    """Malformed non-realtime and real-time STARTs against the cycle model on SoC.
+
+    Ordinary queries must obey query_ok as strictly as real-time ones, never wrap
+    the 20-bit beat address, never probe or fetch when query_ok fails, and leave
+    the engine able to run the following well-formed query.
+    """
+    from dataclasses import replace
+
+    shapes = (Shape(64, 64, 4, 2, 4), Shape(64, 64, 4, 2, 0))  # Task 1 has k=0.
+    collections, base = corpus(shapes, seed=53)
+    rng = random.Random(53)
+    configs = ((THRESHOLD, Setup(THRESHOLD, threshold=4)),
+               (FIXED, Setup(FIXED)), (TABLE, Setup(TABLE, table={})))
+    directory = ROOT / "malformed"
+    for policy, setup in configs:
+        queries = []
+        qaddr = base
+        for i in range(36):
+            kind = i % 6
+            task, address, deadline = 0, qaddr, None
+            if kind == 1:
+                address = (1 << 20) - 1          # Wraps once 2 query beats are added.
+            elif kind == 2:
+                task = 5                          # Never configured task slot.
+            elif kind == 3:
+                task = 1                          # Configured with k = 0.
+            elif kind == 4:
+                task = 8                          # Sets reserved START bit 23.
+            elif kind == 5 and policy == FIXED:
+                deadline = 1000                   # Well-formed real-time without TABLE UB.
+            q = Query(task, [rng.randrange(-100, 100) for _ in range(64)], 24, 1, 2, address)
+            q.deadline = deadline
+            if (kind == 0 or (kind == 5 and deadline is None)):
+                q.probes, q.result = search(collections[0], q.raw)
+            queries.append(q)
+            qaddr += 2
+        run_sessions = [Session(0, queries, 12, False, 4)]
+        # Keep raw query payloads inside the testbench memory array. A malformed
+        # query is never fetched, so park its payload at a safe scratch address
+        # instead of emitting an out-of-range @fffff section that would abort
+        # $readmemh and leave later query vectors uninitialized (X).
+        mem_queries = []
+        scratch = base + 0x4000
+        for q in queries:
+            if q.address + collections[0].shape.query_beats > (1 << 20):
+                q = replace(q, address=scratch)
+                scratch += collections[0].shape.query_beats
+            mem_queries.append(q)
+        memory = memory_image(collections, mem_queries)
+        write_inputs(directory, collections, run_sessions, setup, memory=memory)
+        events, results = simulate(directory, "+gap=2")
+        rows, _ = predict(collections, run_sessions, setup, 2, events[0])
+        check(collections, run_sessions, events, results, rows)
+        done_q = [e for e in events if e["kind"] == "q"]
+        rejected = [e for e in done_q if e["status"] >> 31]
+        accepted = len(done_q) - len(rejected)
+        zero_io = sum(1 for e in rejected if e["bursts"] == 0 and e["beats"] == 0)
+        probed = sum(1 for e in rejected if e["bursts"] > 0)
+        want_accepted = 6 if policy == FIXED else 12
+        want_probed = 6 if policy == FIXED else 0
+        if (accepted, zero_io, probed) != (want_accepted, 24, want_probed):
+            raise ValueError(f"Policy {policy}: accepted/zero-IO/probed counts "
+                             f"{accepted}/{zero_io}/{probed}, expected "
+                             f"{want_accepted}/24/{want_probed}")
+    print("PASS: non-realtime query_ok refusals match the cycle model with zero memory traffic")
+
+
 def main(cases: int) -> None:
     check_guard()
+    check_malformed()
     queries = fills = rejected = stalls = background = 0
     for seed in range(cases):
         collections, sessions, setup, gap = random_case(seed)

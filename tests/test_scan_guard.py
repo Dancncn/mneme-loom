@@ -49,11 +49,12 @@ class ScanGuard(unittest.TestCase):
             self.assertEqual(probe_range(q, c), expected)
 
     def test_invalid_task_or_address_does_not_trigger_a_probe(self):
-        for task, address in ((1, 0), (0, (1 << 20) - 1)):
-            device = Device([Collection(Shape(64, 8, 4, 1, 1))])
-            device.command_end = -1
-            q = Query(task, [0] * 64, 24, 1, 0, address)
-            _, fire, _, _, cost = device.query(q, idle=0, deadline=1000)
-            self.assertIsNone(cost)
-            self.assertEqual(device.idle_from, fire + 1)
-            self.assertEqual(device.measured, (None, None))
+        for deadline in (None, 1000):      # Ordinary queries obey query_ok too.
+            for task, address in ((1, 0), (0, (1 << 20) - 1), (9, 0)):
+                device = Device([Collection(Shape(64, 8, 4, 1, 1))])
+                device.command_end = -1
+                q = Query(task, [0] * 64, 24, 1, 0, address)
+                _, fire, _, _, cost = device.query(q, idle=0, deadline=deadline)
+                self.assertIsNone(cost)
+                self.assertEqual(device.idle_from, fire + 1)
+                self.assertEqual(device.measured, (None, None))
