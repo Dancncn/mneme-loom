@@ -1,4 +1,9 @@
-"""Fit the global rules and packed lookup table from M2 cold-batch timings."""
+"""Fit the global rules and packed lookup table from M2 cold-batch timings.
+
+Deprecated: the plan table is a measured negative result (net -0.056% with a
+full table, +0.190% with non-default rows only, no p99 change). It is no longer
+part of the main flow and is kept as evidence for docs/channels-v2.md.
+"""
 
 import argparse
 import csv
