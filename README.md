@@ -6,7 +6,7 @@ Mneme Loom 研究如何让硬件复用重复任务的执行经验，在有限的
 
 PicoRV32 主控驱动 64 路 INT8 检索引擎，依次完成查询编码、倒排列表选择、相似度扫描和 Top-K。调度器在离线阶段比较预取、驻留和扫描方案，运行时由硬件选路。首版点积引擎提供可逐拍复核的验证基线。检索引擎在独立实验中检验截止期准入和在线更新。
 
-[设计目标](docs/intent.md) · [检索架构与实测](docs/retrieval.md) · [公开数据与 LPDDR5 实验](docs/dram.md) · [策略与成本](docs/alignment.md) · [判决规格](docs/verifier-spec.md) · [验证记录](docs/verifier.md) · [运行仿真](#运行仿真) · [首版点积原型](#首版点积原型)
+[设计目标](docs/intent.md) · [检索架构与实测](docs/retrieval.md) · [公开数据与 LPDDR5 实验](docs/dram.md) · [驻留容量与资源下界](docs/capacity.md) · [策略与成本](docs/alignment.md) · [判决规格](docs/verifier-spec.md) · [验证记录](docs/verifier.md) · [运行仿真](#运行仿真) · [首版点积原型](#首版点积原型)
 
 ## 检索引擎
 

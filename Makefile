@@ -135,7 +135,7 @@ BASELINE_SIM ?= build/scan/Vtb_scan_baseline
 SCAN_CASES ?= 200
 VERILATE = verilator --binary --timing -O3 -Wno-fatal -Wno-lint -Wno-style --x-assign 0
 
-.PHONY: scan-dram dram dram-test dram-real dram-contract dram-lead scan-firmware scan-icarus scan-verilator scan-lint scan-test scan-crosscheck retrieval activity scan-asic
+.PHONY: scan-dram dram dram-test dram-real dram-contract dram-lead scan-firmware scan-icarus scan-verilator scan-lint scan-test scan-crosscheck retrieval capacity activity scan-asic
 
 scan-firmware:
 	mkdir -p build/scan
@@ -199,6 +199,10 @@ scan-crosscheck: scan-icarus scan-verilator
 
 retrieval: scan-verilator
 	$(SCAN_ENV) $(PYTHON) -m bench.retrieval
+
+# Residency budget sweep and a resource lower bound. Model only, no simulator.
+capacity:
+	$(PYTHON) -m bench.capacity
 
 activity: scan-icarus
 	SCAN_SIM="vvp build/scan/tb.vvp" $(PYTHON) -m bench.activity
